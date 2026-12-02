@@ -14,7 +14,12 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # Load optional local .env file (never commit .env to Git)
 load_dotenv(BASE_DIR / ".env")
 
-DEBUG = os.environ.get("DJANGO_DEBUG", "True").lower() in ("true", "1", "yes")
+IS_RENDER = bool(os.environ.get("RENDER") or os.environ.get("RENDER_EXTERNAL_HOSTNAME"))
+DEBUG = os.environ.get("DJANGO_DEBUG", "False" if IS_RENDER else "True").lower() in (
+    "true",
+    "1",
+    "yes",
+)
 
 SECRET_KEY = os.environ.get(
     "DJANGO_SECRET_KEY",
