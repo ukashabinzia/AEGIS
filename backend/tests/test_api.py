@@ -627,3 +627,29 @@ class AegisBackendApiTests(TestCase):
         self.assertEqual(rx_res.status_code, 201)
         listed = anon.get("/api/v1/monitoring/alerts/").json()["results"]
         self.assertEqual(listed[0]["delivery_summary"]["peer_received"], 1)
+
+    def test_cors_preflight_allows_configured_origin_and_blocks_unknown(self):
+        from django.test import override_settings
+
+        allowed = "https://aegis-frontend.onrender.com"
+        unknown = "https://untrusted.example.com"
+        anon = APIClient()
+
+        with override_settings(CORS_ALLOWED_ORIGINS=[allowed]):
+            ok_opt = anon.options(
+                "/api/v1/auth/login/",
+                HTTP_ORIGIN=allowed,
+                HTTP_ACCESS_CONTROL_REQUEST_METHOD="POST",
+                HTTP_ACCESS_CONTROL_REQUEST_HEADERS="content-type,x-csrftoken",
+            )
+            self.assertEqual(ok_opt.status_code, 200)
+            self.assertEqual(ok_opt["Access-Control-Allow-Origin"], allowed)
+            self.assertEqual(ok_opt["Access-Control-Allow-Credentials"], "true")
+
+            bad_opt = anon.options(
+                "/api/v1/auth/login/",
+                HTTP_ORIGIN=unknown,
+                HTTP_ACCESS_CONTROL_REQUEST_METHOD="POST",
+                HTTP_ACCESS_CONTROL_REQUEST_HEADERS="content-type,x-csrftoken",
+            )
+            self.assertNotIn("Access-Control-Allow-Origin", bad_opt)

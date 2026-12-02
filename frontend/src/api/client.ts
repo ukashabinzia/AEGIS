@@ -4,9 +4,18 @@
 // HttpOnly sessionid and csrftoken cookies persist across localhost and 127.0.0.1.
 const DEFAULT_API_BASE = "/api/v1";
 
-export const API_BASE_URL: string = (
-  import.meta.env.VITE_API_BASE_URL || DEFAULT_API_BASE
-).replace(/\/+$/, "");
+function normalizeApiBaseUrl(raw?: string): string {
+  const trimmed = (raw || "").trim().replace(/\/+$/, "");
+  if (!trimmed) return DEFAULT_API_BASE;
+  if (/^https?:\/\//i.test(trimmed)) {
+    return trimmed.endsWith("/api/v1") ? trimmed : `${trimmed}/api/v1`;
+  }
+  return trimmed;
+}
+
+export const API_BASE_URL: string = normalizeApiBaseUrl(
+  import.meta.env.VITE_API_BASE_URL
+);
 
 // In-memory CSRF token cache (updated after /auth/me, /auth/login, /auth/register).
 // Never stored in localStorage.

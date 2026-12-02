@@ -120,24 +120,34 @@ STATIC_ROOT = BASE_DIR / "staticfiles"
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
 # CORS, CSRF & Cookie Security
-CORS_ALLOWED_ORIGINS = [
-    origin.strip()
-    for origin in os.environ.get(
-        "CORS_ALLOWED_ORIGINS",
-        "http://localhost:5173,http://127.0.0.1:5173",
-    ).split(",")
-    if origin.strip()
-]
-CORS_ALLOW_CREDENTIALS = True
+def _parse_origin_list(raw_value: str, fallback: str) -> list[str]:
+    source = raw_value.strip() if raw_value and raw_value.strip() else fallback
+    return [
+        origin.strip().rstrip("/")
+        for origin in source.split(",")
+        if origin.strip().rstrip("/")
+    ]
 
-CSRF_TRUSTED_ORIGINS = [
-    origin.strip()
-    for origin in os.environ.get(
-        "CSRF_TRUSTED_ORIGINS",
-        ",".join(CORS_ALLOWED_ORIGINS),
-    ).split(",")
-    if origin.strip()
+
+CORS_ALLOWED_ORIGINS = _parse_origin_list(
+    os.environ.get("CORS_ALLOWED_ORIGINS", ""),
+    "http://localhost:5173,http://127.0.0.1:5173",
+)
+CORS_ALLOW_CREDENTIALS = True
+CORS_ALLOW_HEADERS = [
+    "accept",
+    "authorization",
+    "content-type",
+    "origin",
+    "user-agent",
+    "x-csrftoken",
+    "x-requested-with",
 ]
+
+CSRF_TRUSTED_ORIGINS = _parse_origin_list(
+    os.environ.get("CSRF_TRUSTED_ORIGINS", ""),
+    ",".join(CORS_ALLOWED_ORIGINS),
+)
 
 SESSION_COOKIE_HTTPONLY = True
 SESSION_COOKIE_SECURE = not DEBUG
