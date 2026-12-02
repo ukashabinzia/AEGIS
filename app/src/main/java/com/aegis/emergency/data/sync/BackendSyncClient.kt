@@ -1,0 +1,598 @@
+package com.aegis.emergency.data.sync
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import com.aegis.emergency.BuildConfig
+import com.aegis.emergency.data.auth.AuthenticatedCitizen
+import com.aegis.emergency.data.auth.SecureAuthStorage
+import com.aegis.emergency.data.local.AegisDatabase
+import com.aegis.emergency.data.local.AlertDeliveryStatus
+import com.aegis.emergency.data.local.AlertEntity
+import com.aegis.emergency.data.local.DeliveryStatus
+import com.aegis.emergency.data.local.OutboxMessageEntity
+import com.aegis.emergency.protocol.AegisAlertEnvelope
+import com.aegis.emergency.protocol.AegisEnvelope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.time.Instant
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+
+object AegisPreferences {
+    private const val PREFS_NAME = "aegis_device_prefs"
+    private const val KEY_DEVICE_ID = "device_id"
+
+    fun getOrCreateDeviceId(context: Context): String {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val existing = prefs.getString(KEY_DEVICE_ID, null)
+        if (!existing.isNullOrBlank()) return existing
+        val created = "android-${UUID.randomUUID().toString().take(8)}"
+        prefs.edit().putString(KEY_DEVICE_ID, created).apply()
+        return created
+    }
+
+    /** Permanent automatic backend URL configured via Android BuildConfig (no manual citizen setup). */
+    fun getBackendUrl(): String = BuildConfig.API_BASE_URL.trimEnd('/')
+}
+
+enum class BackendReachability {
+    UNKNOWN,
+    REACHABLE,
+    UNREACHABLE,
+}
+
+data class SyncBatchOutcome(
+    val syncedCount: Int,
+    val backendReachable: Boolean,
+    val hasRetryablePending: Boolean,
+    val message: String,
+)
+
+data class AuthActionOutcome(
+    val success: Boolean,
+    val user: AuthenticatedCitizen? = null,
+    val error: String? = null,
+)
+
+class BackendSyncClient(private val context: Context) {
+    private val authStorage = SecureAuthStorage(context)
+    private val http = OkHttpClient.Builder()
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(12, TimeUnit.SECONDS)
+        .build()
+
+    private val jsonMedia = "application/json; charset=utf-8".toMediaType()
+
+    private fun Request.Builder.withAuthHeader(): Request.Builder {
+        val token = authStorage.getToken()
+        if (!token.isNullOrBlank()) {
+            header("Authorization", "Token $token")
+        }
+        return this
+    }
+
+    fun hasActiveInternet(): Boolean {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val net = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(net) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    }
+
+    suspend fun login(username: String, password: String): AuthActionOutcome =
+        withContext(Dispatchers.IO) {
+            if (!hasActiveInternet()) {
+                return@withContext AuthActionOutcome(false, error = "No internet connection available.")
+            }
+            val body = JSONObject().apply {
+                put("username", username.trim())
+                put("password", password)
+            }.toString()
+            val req = Request.Builder()
+                .url("${AegisPreferences.getBackendUrl()}/auth/mobile/login/")
+                .post(body.toRequestBody(jsonMedia))
+                .build()
+            try {
+                http.newCall(req).execute().use { resp ->
+                    val raw = resp.body?.string() ?: "{}"
+                    val json = JSONObject(raw)
+                    if (!resp.isSuccessful) {
+                        return@use AuthActionOutcome(
+                            false,
+                            error = json.optString("detail", "Invalid username or password."),
+                        )
+                    }
+                    _reachability.value = BackendReachability.REACHABLE
+                    val token = json.getString("token")
+                    val u = json.getJSONObject("user")
+                    val citizen = AuthenticatedCitizen(
+                        userId = u.optInt("id", 0),
+                        username = u.getString("username"),
+                        fullName = u.optString("full_name", u.getString("username")),
+                        role = json.optString("role", "CITIZEN"),
+                    )
+                    authStorage.saveSession(token, citizen)
+                    AuthActionOutcome(true, user = citizen)
+                }
+            } catch (e: Exception) {
+                _reachability.value = BackendReachability.UNREACHABLE
+                AuthActionOutcome(false, error = "Unable to reach AEGIS server: ${e.message ?: "network error"}")
+            }
+        }
+
+    suspend fun registerCitizen(
+        username: String,
+        password: String,
+        fullName: String,
+        email: String,
+    ): AuthActionOutcome = withContext(Dispatchers.IO) {
+        if (!hasActiveInternet()) {
+            return@withContext AuthActionOutcome(false, error = "No internet connection available.")
+        }
+        val body = JSONObject().apply {
+            put("username", username.trim())
+            put("password", password)
+            put("full_name", fullName.trim())
+            put("email", email.trim())
+        }.toString()
+        val req = Request.Builder()
+            .url("${AegisPreferences.getBackendUrl()}/auth/mobile/register/")
+            .post(body.toRequestBody(jsonMedia))
+            .build()
+        try {
+            http.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string() ?: "{}"
+                val json = JSONObject(raw)
+                if (!resp.isSuccessful) {
+                    return@use AuthActionOutcome(
+                        false,
+                        error = json.optString("detail", "Registration failed."),
+                    )
+                }
+                _reachability.value = BackendReachability.REACHABLE
+                val token = json.getString("token")
+                val u = json.getJSONObject("user")
+                val citizen = AuthenticatedCitizen(
+                    userId = u.optInt("id", 0),
+                    username = u.getString("username"),
+                    fullName = u.optString("full_name", u.getString("username")),
+                    role = json.optString("role", "CITIZEN"),
+                )
+                authStorage.saveSession(token, citizen)
+                AuthActionOutcome(true, user = citizen)
+            }
+        } catch (e: Exception) {
+            _reachability.value = BackendReachability.UNREACHABLE
+            AuthActionOutcome(false, error = "Unable to reach AEGIS server: ${e.message ?: "network error"}")
+        }
+    }
+
+    /** Verifies persisted token against server when online; clears session on 401/expired token. */
+    suspend fun verifySessionIfOnline(): AuthenticatedCitizen? = withContext(Dispatchers.IO) {
+        val localUser = authStorage.getUser() ?: return@withContext null
+        if (!hasActiveInternet()) return@withContext localUser
+        val req = Request.Builder()
+            .url("${AegisPreferences.getBackendUrl()}/auth/me/")
+            .withAuthHeader()
+            .get()
+            .build()
+        return@withContext try {
+            http.newCall(req).execute().use { resp ->
+                if (resp.code == 401 || resp.code == 403) {
+                    authStorage.clearSession()
+                    return@use null
+                }
+                if (!resp.isSuccessful) return@use localUser
+                _reachability.value = BackendReachability.REACHABLE
+                val json = JSONObject(resp.body?.string() ?: "{}")
+                if (!json.optBoolean("is_authenticated", false)) {
+                    authStorage.clearSession()
+                    return@use null
+                }
+                localUser
+            }
+        } catch (_: Exception) {
+            // Preserve offline authenticated usability when backend is unreachable
+            localUser
+        }
+    }
+
+    suspend fun logout() = withContext(Dispatchers.IO) {
+        val token = authStorage.getToken()
+        if (!token.isNullOrBlank() && hasActiveInternet()) {
+            try {
+                val req = Request.Builder()
+                    .url("${AegisPreferences.getBackendUrl()}/auth/mobile/logout/")
+                    .header("Authorization", "Token $token")
+                    .post("{}".toRequestBody(jsonMedia))
+                    .build()
+                http.newCall(req).execute().close()
+            } catch (_: Exception) {
+            }
+        }
+        authStorage.clearSession()
+    }
+
+    /** Fetch active admin-issued signed alerts from backend and persist in Room for offline viewing & relay. */
+    suspend fun fetchAndStoreActiveAlerts(): Int = withContext(Dispatchers.IO) {
+        if (!hasActiveInternet()) return@withContext 0
+        val dao = AegisDatabase.getInstance(context).aegisDao()
+        val deviceId = AegisPreferences.getOrCreateDeviceId(context)
+        val req = Request.Builder()
+            .url("${AegisPreferences.getBackendUrl()}/monitoring/alerts/")
+            .withAuthHeader()
+            .get()
+            .build()
+
+        return@withContext try {
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    _reachability.value = BackendReachability.UNREACHABLE
+                    return@use 0
+                }
+                _reachability.value = BackendReachability.REACHABLE
+                val root = JSONObject(resp.body?.string() ?: "{}")
+                val results = root.optJSONArray("results") ?: JSONArray()
+                var stored = 0
+                for (i in 0 until results.length()) {
+                    val item = results.getJSONObject(i)
+                    val alertId = item.getString("id")
+                    val sig = item.optString("signature_hmac", "")
+                    val alreadyStored = dao.hasAlert(alertId)
+                    val entity = AlertEntity(
+                        alertId = alertId,
+                        title = item.getString("title"),
+                        description = item.getString("description"),
+                        hazardType = item.optString("hazard_type", "PUBLIC_SAFETY"),
+                        severity = item.optString("severity", "WARNING"),
+                        recordClassification = item.optString("record_classification", "INTERNAL_ALERT"),
+                        affectedArea = item.optString("affected_area", item.optString("region_code", "")),
+                        regionCode = item.optString("region_code", ""),
+                        sourceName = item.optString("source_name", "AEGIS Operations"),
+                        effectiveFromUtc = item.optString("effective_from", Instant.now().toString()),
+                        effectiveUntilUtc = item.getString("effective_until"),
+                        hopCount = 0,
+                        ttlHops = item.optInt("ttl_hops", 5),
+                        hopTraceCsv = deviceId,
+                        signatureHmac = sig,
+                        deliveryStatus = AlertDeliveryStatus.ALERT_RECEIVED_SERVER,
+                        sourceChannel = "SERVER",
+                    )
+                    dao.upsertAlert(entity)
+                    if (!alreadyStored) {
+                        postAlertReceipt(
+                            alertId = alertId,
+                            eventType = AlertDeliveryStatus.ALERT_RECEIVED_SERVER,
+                            hopCount = 0,
+                            detail = "Fetched signed alert directly from AEGIS backend.",
+                        )
+                    }
+                    stored++
+                }
+                stored
+            }
+        } catch (_: Exception) {
+            _reachability.value = BackendReachability.UNREACHABLE
+            0
+        }
+    }
+
+    fun postAlertReceipt(
+        alertId: String,
+        eventType: String,
+        hopCount: Int = 0,
+        viaPeerDeviceId: String = "",
+        detail: String = "",
+    ) {
+        if (!hasActiveInternet()) return
+        val deviceId = AegisPreferences.getOrCreateDeviceId(context)
+        val payload = JSONObject().apply {
+            put("device_id", deviceId)
+            put("via_peer_device_id", viaPeerDeviceId)
+            put("event_type", eventType)
+            put("hop_count", hopCount)
+            put("detail", detail)
+        }.toString()
+        val req = Request.Builder()
+            .url("${AegisPreferences.getBackendUrl()}/monitoring/alerts/$alertId/receipt/")
+            .withAuthHeader()
+            .post(payload.toRequestBody(jsonMedia))
+            .build()
+        try {
+            http.newCall(req).execute().close()
+        } catch (_: Exception) {
+        }
+    }
+
+    suspend fun syncPendingBatch(manualTrigger: Boolean = false): SyncBatchOutcome =
+        withContext(Dispatchers.IO) {
+            val dao = AegisDatabase.getInstance(context).aegisDao()
+            if (manualTrigger) {
+                dao.rearmFailedForCloudRetry()
+            }
+
+            val pending = dao.getPendingForCloudSync()
+            if (pending.isEmpty()) {
+                return@withContext SyncBatchOutcome(
+                    syncedCount = 0,
+                    backendReachable = _reachability.value == BackendReachability.REACHABLE,
+                    hasRetryablePending = false,
+                    message = "No pending messages to synchronize.",
+                )
+            }
+            if (!hasActiveInternet()) {
+                return@withContext SyncBatchOutcome(
+                    syncedCount = 0,
+                    backendReachable = false,
+                    hasRetryablePending = true,
+                    message = "No validated internet connection.",
+                )
+            }
+
+            val carrierId = AegisPreferences.getOrCreateDeviceId(context)
+            val messagesArray = JSONArray()
+            val validPending = mutableListOf<OutboxMessageEntity>()
+            val nowMs = System.currentTimeMillis()
+
+            for (item in pending) {
+                val env = item.toEnvelope()
+                if (env.isExpired()) {
+                    dao.updateDeliveryStatus(
+                        messageId = item.messageId,
+                        status = DeliveryStatus.EXPIRED,
+                        error = "Envelope expired before cloud sync",
+                    )
+                    continue
+                }
+                if (!manualTrigger && item.deliveryStatus == DeliveryStatus.DELIVERY_FAILED) {
+                    continue
+                }
+                dao.recordAttempt(item.messageId, nowMs)
+                validPending.add(item)
+                messagesArray.put(env.toBackendSyncMessage(carrierId))
+            }
+
+            if (validPending.isEmpty()) {
+                return@withContext SyncBatchOutcome(
+                    syncedCount = 0,
+                    backendReachable = _reachability.value == BackendReachability.REACHABLE,
+                    hasRetryablePending = false,
+                    message = "No eligible messages ready for cloud sync.",
+                )
+            }
+
+            val bodyJson = JSONObject().apply { put("messages", messagesArray) }.toString()
+            val url = "${AegisPreferences.getBackendUrl()}/sync/batch/"
+            val req = Request.Builder()
+                .url(url)
+                .withAuthHeader()
+                .post(bodyJson.toRequestBody(jsonMedia))
+                .build()
+
+            return@withContext try {
+                http.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        _reachability.value = BackendReachability.UNREACHABLE
+                        val anyRetryable = markBatchFailure(
+                            dao = dao,
+                            items = validPending,
+                            errorMsg = "Backend returned HTTP ${resp.code}",
+                            nowMs = nowMs,
+                        )
+                        return@use SyncBatchOutcome(
+                            syncedCount = 0,
+                            backendReachable = false,
+                            hasRetryablePending = anyRetryable,
+                            message = "Backend unreachable or rejected batch (HTTP ${resp.code}); queued for cloud retry.",
+                        )
+                    }
+
+                    _reachability.value = BackendReachability.REACHABLE
+                    val root = JSONObject(resp.body?.string() ?: "{}")
+                    val results = root.optJSONArray("results") ?: JSONArray()
+                    val acceptedAt = Instant.now().toString()
+                    var syncedCount = 0
+                    var retryableRemaining = false
+
+                    for (i in 0 until results.length()) {
+                        val r = results.getJSONObject(i)
+                        val msgId = r.getString("message_id")
+                        val procStatus = r.optString("processing_status")
+                        val incId = if (r.isNull("incident_id")) null else r.optString("incident_id")
+                        if (procStatus == "ACCEPTED" || procStatus == "DUPLICATE") {
+                            dao.updateDeliveryStatus(
+                                messageId = msgId,
+                                status = DeliveryStatus.SYNCED_SERVER,
+                                incidentId = incId,
+                                error = null,
+                                serverAcceptedAtUtc = acceptedAt,
+                                nextRetryEpochMs = null,
+                            )
+                            dao.markServerAcked(msgId)
+                            syncedCount++
+                        } else {
+                            val current = dao.getMessageById(msgId)
+                            val nextAttempt = (current?.retryCount ?: 0) + 1
+                            val (status, nextDelayMs) = nextCloudRetryState(nextAttempt)
+                            if (status != DeliveryStatus.DELIVERY_FAILED) retryableRemaining = true
+                            dao.recordRetryFailure(
+                                messageId = msgId,
+                                status = status,
+                                error = r.optString("errors", "Backend validation failed"),
+                                nextRetryEpochMs = nextDelayMs?.let { nowMs + it },
+                                attemptAt = nowMs,
+                            )
+                        }
+                    }
+
+                    emitLiveTelemetry(
+                        eventType = "GATEWAY_BATCH_SYNC",
+                        detail = "Synced $syncedCount/${validPending.size} offline message(s) to Django backend.",
+                        internetOnline = true,
+                    )
+                    SyncBatchOutcome(
+                        syncedCount = syncedCount,
+                        backendReachable = true,
+                        hasRetryablePending = retryableRemaining,
+                        message = "Backend accepted $syncedCount/${validPending.size} message(s).",
+                    )
+                }
+            } catch (e: Exception) {
+                _reachability.value = BackendReachability.UNREACHABLE
+                val reason = e.message ?: "backend unreachable"
+                val anyRetryable = markBatchFailure(
+                    dao = dao,
+                    items = validPending,
+                    errorMsg = "Backend unreachable: $reason",
+                    nowMs = nowMs,
+                )
+                SyncBatchOutcome(
+                    syncedCount = 0,
+                    backendReachable = false,
+                    hasRetryablePending = anyRetryable,
+                    message = "Backend unreachable ($reason) — retained as QUEUED_FOR_CLOUD.",
+                )
+            }
+        }
+
+    private suspend fun markBatchFailure(
+        dao: com.aegis.emergency.data.local.AegisDao,
+        items: List<OutboxMessageEntity>,
+        errorMsg: String,
+        nowMs: Long,
+    ): Boolean {
+        var anyRetryable = false
+        for (item in items) {
+            val nextAttempt = item.retryCount + 1
+            val (status, nextDelayMs) = nextCloudRetryState(nextAttempt)
+            if (status != DeliveryStatus.DELIVERY_FAILED) anyRetryable = true
+            dao.recordRetryFailure(
+                messageId = item.messageId,
+                status = status,
+                error = errorMsg,
+                nextRetryEpochMs = nextDelayMs?.let { nowMs + it },
+                attemptAt = nowMs,
+            )
+        }
+        return anyRetryable
+    }
+
+    /** Emit strictly separated LIVE_DEVICE telemetry to /api/v1/network/telemetry/. */
+    fun emitLiveTelemetry(
+        eventType: String,
+        detail: String,
+        peerDeviceId: String = "",
+        messageId: String = "",
+        hopCount: Int = 0,
+        internetOnline: Boolean = hasActiveInternet(),
+    ) {
+        if (!internetOnline) return
+        val deviceId = AegisPreferences.getOrCreateDeviceId(context)
+        val payload = JSONObject().apply {
+            put("event_scope", "LIVE_DEVICE")
+            put("device_id", deviceId)
+            put("peer_device_id", peerDeviceId)
+            put("message_id", messageId)
+            put("event_type", eventType)
+            put("hop_count", hopCount)
+            put("ttl_hops", 5)
+            put("internet_online", internetOnline)
+            put("detail", detail)
+        }.toString()
+
+        val req = Request.Builder()
+            .url("${AegisPreferences.getBackendUrl()}/network/telemetry/")
+            .withAuthHeader()
+            .post(payload.toRequestBody(jsonMedia))
+            .build()
+        try {
+            http.newCall(req).execute().close()
+        } catch (_: Exception) {
+        }
+    }
+
+    companion object {
+        const val MAX_CLOUD_RETRIES = 5
+        private val CLOUD_BACKOFF_MS = longArrayOf(
+            30_000L,
+            60_000L,
+            120_000L,
+            240_000L,
+            300_000L,
+        )
+
+        private val _reachability = MutableStateFlow(BackendReachability.UNKNOWN)
+        val reachability: StateFlow<BackendReachability> = _reachability
+
+        fun nextCloudRetryState(attemptNumber: Int): Pair<String, Long?> {
+            if (attemptNumber >= MAX_CLOUD_RETRIES) {
+                return DeliveryStatus.DELIVERY_FAILED to null
+            }
+            val delayMs = CLOUD_BACKOFF_MS[(attemptNumber - 1).coerceIn(0, CLOUD_BACKOFF_MS.lastIndex)]
+            val status = if (attemptNumber == 1) {
+                DeliveryStatus.QUEUED_FOR_CLOUD
+            } else {
+                DeliveryStatus.RETRY_PENDING
+            }
+            return status to delayMs
+        }
+    }
+}
+
+fun OutboxMessageEntity.toEnvelope(): AegisEnvelope = AegisEnvelope(
+    messageId = messageId,
+    originDeviceId = originDeviceId,
+    priority = priority,
+    createdAtUtc = createdAtUtc,
+    expiresAtUtc = expiresAtUtc,
+    hopCount = hopCount,
+    ttlHops = ttlHops,
+    hopTrace = hopTraceCsv.split(",").filter { it.isNotBlank() },
+    incidentType = incidentType,
+    description = description,
+    latitude = latitude,
+    longitude = longitude,
+)
+
+fun AegisEnvelope.toOutboxEntity(status: String): OutboxMessageEntity = OutboxMessageEntity(
+    messageId = messageId,
+    originDeviceId = originDeviceId,
+    incidentType = incidentType,
+    description = description,
+    latitude = latitude,
+    longitude = longitude,
+    priority = priority,
+    hopCount = hopCount,
+    ttlHops = ttlHops,
+    hopTraceCsv = hopTrace.joinToString(","),
+    createdAtUtc = createdAtUtc,
+    expiresAtUtc = expiresAtUtc,
+    deliveryStatus = status,
+)
+
+fun AlertEntity.toAlertEnvelope(): AegisAlertEnvelope = AegisAlertEnvelope(
+    alertId = alertId,
+    title = title,
+    description = description,
+    hazardType = hazardType,
+    severity = severity,
+    recordClassification = recordClassification,
+    affectedArea = affectedArea,
+    regionCode = regionCode,
+    sourceName = sourceName,
+    effectiveFromUtc = effectiveFromUtc,
+    effectiveUntilUtc = effectiveUntilUtc,
+    hopCount = hopCount,
+    ttlHops = ttlHops,
+    hopTrace = hopTraceCsv.split(",").filter { it.isNotBlank() },
+    signatureHmac = signatureHmac,
+)

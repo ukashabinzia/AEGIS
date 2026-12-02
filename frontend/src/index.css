@@ -1,0 +1,53 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html,
+  body,
+  #root {
+    min-height: 100%;
+  }
+
+  body {
+    background-color: #060a13;
+    background-image:
+      radial-gradient(circle at 12% 10%, rgba(56, 189, 248, 0.08), transparent 36%),
+      radial-gradient(circle at 88% 8%, rgba(239, 68, 68, 0.08), transparent 34%),
+      radial-gradient(circle at 50% 100%, rgba(30, 41, 59, 0.35), transparent 55%);
+    background-attachment: fixed;
+  }
+}
+
+/* Liquid-Glass / Glassmorphism Surface System */
+.glass-panel {
+  background: linear-gradient(
+    145deg,
+    rgba(15, 23, 42, 0.72),
+    rgba(9, 14, 28, 0.82)
+  );
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.06),
+    0 12px 32px -16px rgba(0, 0, 0, 0.65);
+}
+
+.glass-card {
+  background: linear-gradient(
+    155deg,
+    rgba(30, 41, 59, 0.48),
+    rgba(15, 23, 42, 0.68)
+  );
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(148, 163, 184, 0.14);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+}
+
+/* Ensure Leaflet map stays cleanly beneath modals/dropdowns */
+.leaflet-container {
+  z-index: 1;
+  font-family: inherit;
+}

@@ -1,0 +1,19 @@
+{
+  "name": "AEGIS Citizen Emergency Portal",
+  "short_name": "AEGIS SOS",
+  "description": "Autonomous Emergency Grid & Intelligence System — When Networks Fail, We Don't.",
+  "start_url": "/citizen",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0b1120",
+  "theme_color": "#dc2626",
+  "icons": [
+    {
+      "src": "/icons/aegis-icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
