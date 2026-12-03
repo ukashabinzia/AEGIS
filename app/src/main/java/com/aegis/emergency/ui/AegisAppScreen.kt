@@ -2,11 +2,13 @@ package com.aegis.emergency.ui
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.pm.PackageManager
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,8 +21,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -36,7 +40,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -51,10 +54,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import com.aegis.emergency.data.auth.AuthenticatedCitizen
 import com.aegis.emergency.data.auth.SecureAuthStorage
 import com.aegis.emergency.data.local.AegisDatabase
 import com.aegis.emergency.data.local.AlertEntity
+import com.aegis.emergency.data.local.CitizenReportEntity
 import com.aegis.emergency.data.local.DeliveryStatus
 import com.aegis.emergency.data.local.OutboxMessageEntity
 import com.aegis.emergency.data.local.SeenMessageEntity
@@ -67,6 +72,8 @@ import com.aegis.emergency.p2p.AegisMeshForegroundService
 import com.aegis.emergency.p2p.NearbyRelayManager
 import com.aegis.emergency.protocol.AegisEnvelope
 import com.google.android.gms.location.LocationServices
+import com.google.android.gms.location.Priority
+import com.google.android.gms.tasks.CancellationTokenSource
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -81,6 +88,16 @@ private val AccentEmerald = Color(0xFF10B981)
 private val AccentAmber = Color(0xFFFBBF24)
 private val AccentMuted = Color(0xFF94A3B8)
 
+private val EMERGENCY_CATEGORIES = listOf(
+    "MEDICAL" to "Medical",
+    "FIRE" to "Fire",
+    "FLOOD" to "Flood",
+    "EARTHQUAKE" to "Earthquake",
+    "STRUCTURAL_COLLAPSE" to "Collapse",
+    "LANDSLIDE" to "Landslide",
+    "OTHER" to "Other / Rescue",
+)
+
 private fun formatEpochTime(epochMs: Long?): String {
     if (epochMs == null || epochMs <= 0L) return "Not attempted"
     val fmt = SimpleDateFormat("HH:mm:ss", Locale.US)
@@ -88,12 +105,18 @@ private fun formatEpochTime(epochMs: Long?): String {
 }
 
 private fun statusColor(status: String): Color = when (status) {
-    DeliveryStatus.SYNCED_SERVER -> AccentEmerald
-    DeliveryStatus.ACK_RECEIVED -> AccentSky
-    DeliveryStatus.PEER_RECEIVED, DeliveryStatus.QUEUED_FOR_CLOUD -> AccentAmber
+    DeliveryStatus.SYNCED_SERVER, "RESOLVED" -> AccentEmerald
+    DeliveryStatus.ACK_RECEIVED, "VERIFIED", "IN_PROGRESS" -> AccentSky
+    DeliveryStatus.PEER_RECEIVED, DeliveryStatus.QUEUED_FOR_CLOUD, "DISPATCH_PENDING" -> AccentAmber
     DeliveryStatus.RETRY_PENDING, DeliveryStatus.SEARCHING_FOR_PEERS -> Color(0xFFF97316)
-    DeliveryStatus.DELIVERY_FAILED, DeliveryStatus.EXPIRED -> Color(0xFFF87171)
+    DeliveryStatus.DELIVERY_FAILED, DeliveryStatus.EXPIRED, "FALSE_ALARM" -> Color(0xFFF87171)
     else -> AccentMuted
+}
+
+private fun formatClassificationLabel(classification: String): String = when (classification) {
+    "OFFICIAL_WARNING" -> "Verified Official Government Alert"
+    "PREDICTED_RISK" -> "Forecast-Based Risk Notice"
+    else -> "Internal AEGIS Operations Alert"
 }
 
 @SuppressLint("MissingPermission")
@@ -119,6 +142,7 @@ fun AegisAppScreen(
         authChecked = true
         if (verified != null && syncClient.hasActiveInternet()) {
             syncClient.fetchAndStoreActiveAlerts()
+            syncClient.fetchMySubmittedReports()
         }
     }
 
@@ -140,6 +164,7 @@ fun AegisAppScreen(
                 scope.launch {
                     if (syncClient.hasActiveInternet()) {
                         syncClient.fetchAndStoreActiveAlerts()
+                        syncClient.fetchMySubmittedReports()
                         nearbyManager.forwardActiveAlertsToConnectedPeers()
                     }
                 }
@@ -151,6 +176,7 @@ fun AegisAppScreen(
     val user = currentUser!!
     val outbox by dao.observeOutbox().collectAsState(initial = emptyList())
     val alerts by dao.observeAlerts().collectAsState(initial = emptyList())
+    val myReports by dao.observeCitizenReports().collectAsState(initial = emptyList())
     val meshRunning by nearbyManager.isRunning.collectAsState()
     val fgServiceRunning by AegisMeshForegroundService.serviceRunning.collectAsState()
     val meshStatus by nearbyManager.statusText.collectAsState()
@@ -162,12 +188,62 @@ fun AegisAppScreen(
     LaunchedEffect(openAlertsSignal) {
         if (openAlertsSignal > 0) selectedTab = 1
     }
-    var incidentType by remember { mutableStateOf("FLOOD") }
+
+    var incidentType by remember { mutableStateOf("MEDICAL") }
     var description by remember { mutableStateOf("") }
-    var latitude by remember { mutableDoubleStateOf(33.6844) }
-    var longitude by remember { mutableDoubleStateOf(73.0479) }
-    var gpsStatus by remember { mutableStateOf("Tap Grant Permissions to lock GPS") }
+    // Never invent fake GPS coordinates: start null until real GPS is captured or entered manually
+    var latitude by remember { mutableStateOf<Double?>(null) }
+    var longitude by remember { mutableStateOf<Double?>(null) }
+    var accuracyMeters by remember { mutableStateOf<Float?>(null) }
+    var gpsStatus by remember { mutableStateOf("Location not captured yet") }
+    var manualLocationMode by remember { mutableStateOf(false) }
+    var manualLatText by remember { mutableStateOf("") }
+    var manualLonText by remember { mutableStateOf("") }
     var feedback by remember { mutableStateOf<String?>(null) }
+    var reportsSubTab by remember { mutableIntStateOf(0) } // 0 = Server Reports, 1 = Local Queue
+
+    fun captureLiveGps() {
+        val hasFine = ContextCompat.checkSelfPermission(
+            context, Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        val hasCoarse = ContextCompat.checkSelfPermission(
+            context, Manifest.permission.ACCESS_COARSE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasFine && !hasCoarse) {
+            gpsStatus = "Location permission denied — use Manual Coordinates fallback below."
+            manualLocationMode = true
+            return
+        }
+        gpsStatus = "Acquiring GPS fix..."
+        val fused = LocationServices.getFusedLocationProviderClient(context)
+        val cts = CancellationTokenSource()
+        fused.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, cts.token)
+            .addOnSuccessListener { loc ->
+                if (loc != null) {
+                    latitude = loc.latitude
+                    longitude = loc.longitude
+                    accuracyMeters = if (loc.hasAccuracy()) loc.accuracy else null
+                    val accText = accuracyMeters?.let { " (±${it.toInt()}m)" } ?: ""
+                    gpsStatus = "GPS locked: ${"%.5f".format(loc.latitude)}, ${"%.5f".format(loc.longitude)}$accText"
+                } else {
+                    fused.lastLocation.addOnSuccessListener { last ->
+                        if (last != null) {
+                            latitude = last.latitude
+                            longitude = last.longitude
+                            accuracyMeters = if (last.hasAccuracy()) last.accuracy else null
+                            gpsStatus = "Last known GPS: ${"%.5f".format(last.latitude)}, ${"%.5f".format(last.longitude)}"
+                        } else {
+                            gpsStatus = "GPS unavailable indoors — enter Manual Coordinates below."
+                            manualLocationMode = true
+                        }
+                    }
+                }
+            }
+            .addOnFailureListener {
+                gpsStatus = "GPS unavailable — enter Manual Coordinates below."
+                manualLocationMode = true
+            }
+    }
 
     val requiredPermissions = remember {
         buildList {
@@ -188,30 +264,34 @@ fun AegisAppScreen(
     val permLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { grants ->
-        val locGranted = grants[Manifest.permission.ACCESS_FINE_LOCATION] == true
+        val locGranted = grants[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            grants[Manifest.permission.ACCESS_COARSE_LOCATION] == true
         if (locGranted) {
-            LocationServices.getFusedLocationProviderClient(context).lastLocation
-                .addOnSuccessListener { loc ->
-                    if (loc != null) {
-                        latitude = loc.latitude
-                        longitude = loc.longitude
-                        gpsStatus = "GPS locked (${"%.4f".format(latitude)}, ${"%.4f".format(longitude)})"
-                    } else {
-                        gpsStatus = "GPS enabled; using last known coordinates"
-                    }
-                }
+            captureLiveGps()
+        } else {
+            gpsStatus = "Location permission denied — manual coordinates remain available."
+            manualLocationMode = true
         }
         val nearbyReady = grants.entries
-            .filter { it.key != Manifest.permission.POST_NOTIFICATIONS }
+            .filter {
+                it.key != Manifest.permission.POST_NOTIFICATIONS &&
+                    it.key != Manifest.permission.ACCESS_FINE_LOCATION &&
+                    it.key != Manifest.permission.ACCESS_COARSE_LOCATION
+            }
             .all { it.value }
         if (nearbyReady) {
             AegisMeshForegroundService.start(context)
-        } else {
-            feedback = "Nearby permissions required for offline P2P mesh discovery."
         }
     }
 
     fun submitEmergencyReport() {
+        val resolvedLat = if (manualLocationMode) manualLatText.toDoubleOrNull() else latitude
+        val resolvedLon = if (manualLocationMode) manualLonText.toDoubleOrNull() else longitude
+        if (resolvedLat == null || resolvedLon == null || resolvedLat !in -90.0..90.0 || resolvedLon !in -180.0..180.0) {
+            feedback = "Capture live GPS or enter valid manual coordinates before submitting."
+            manualLocationMode = true
+            return
+        }
         val text = description.trim().ifBlank {
             "Emergency SOS requested by ${user.fullName} (${user.username})."
         }
@@ -220,10 +300,11 @@ fun AegisAppScreen(
                 originDeviceId = "${user.fullName} (${user.username})|$deviceId",
                 incidentType = incidentType,
                 description = text,
-                latitude = latitude,
-                longitude = longitude,
+                latitude = resolvedLat,
+                longitude = resolvedLon,
                 priority = "CRITICAL",
             )
+            // 1. Always persist locally in Room before any transmission attempt
             dao.markSeen(SeenMessageEntity(messageId = env.messageId))
             dao.upsertOutbox(env.toOutboxEntity(DeliveryStatus.SAVED_LOCAL))
             description = ""
@@ -232,11 +313,12 @@ fun AegisAppScreen(
                 dao.updateDeliveryStatus(env.messageId, DeliveryStatus.QUEUED_FOR_CLOUD)
                 val outcome = syncClient.syncPendingBatch(manualTrigger = false)
                 if (outcome.syncedCount > 0 && dao.getDeliveryStatus(env.messageId) == DeliveryStatus.SYNCED_SERVER) {
-                    feedback = "Confirmed by backend (SYNCED_SERVER): ${outcome.message}"
+                    syncClient.fetchMySubmittedReports()
+                    feedback = "Confirmed by AEGIS backend (SYNCED_SERVER)."
                 } else {
                     SyncWorker.enqueueWhenOnline(context, replaceExisting = false)
                     nearbyManager.onNewSosQueued()
-                    feedback = "Backend unreachable — retained as QUEUED_FOR_CLOUD & eligible for Nearby peer relay."
+                    feedback = "Backend unreachable — saved as QUEUED_FOR_CLOUD & attempting Nearby peer relay."
                 }
             } else {
                 SyncWorker.enqueueWhenOnline(context, replaceExisting = false)
@@ -246,12 +328,12 @@ fun AegisAppScreen(
                     }
                     nearbyManager.onNewSosQueued()
                     feedback = if (peers.values.any { it.connected }) {
-                        "Offline — saved locally and sending to connected peer (awaiting RELAY_ACK)."
+                        "Offline — saved locally and relaying to connected peer (awaiting RELAY_ACK)."
                     } else {
                         "Offline — saved locally; searching for nearby AEGIS peers."
                     }
                 } else {
-                    feedback = "Offline — SAVED_LOCAL. Start P2P Radio to discover nearby AEGIS phones."
+                    feedback = "Offline — SAVED_LOCAL. Start Offline Mesh to discover nearby AEGIS phones."
                 }
             }
         }
@@ -276,8 +358,8 @@ fun AegisAppScreen(
                 NavigationBarItem(
                     selected = selectedTab == 2,
                     onClick = { selectedTab = 2 },
-                    icon = { Text("${outbox.size}", fontWeight = FontWeight.Bold) },
-                    label = { Text("Status") },
+                    icon = { Text("${myReports.size + outbox.size}", fontWeight = FontWeight.Bold) },
+                    label = { Text("My Reports") },
                 )
                 NavigationBarItem(
                     selected = selectedTab == 3,
@@ -295,7 +377,7 @@ fun AegisAppScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            // Header
+            // Top Status Bar
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -303,7 +385,7 @@ fun AegisAppScreen(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text("AEGIS", color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.ExtraBold)
-                    Text("${user.fullName} (@${user.username}) · $deviceId", color = AccentMuted, fontSize = 10.sp)
+                    Text("${user.fullName} (@${user.username})", color = AccentMuted, fontSize = 11.sp)
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
                     StatusPill(
@@ -321,93 +403,128 @@ fun AegisAppScreen(
                         BackendReachability.UNKNOWN -> AccentMuted
                     }
                     StatusPill(text = apiLabel, color = apiColor)
-                    TextButton(onClick = {
-                        scope.launch {
-                            syncClient.logout()
-                            currentUser = null
-                        }
-                    }) {
-                        Text("Sign Out", color = Color(0xFFF87171), fontSize = 11.sp)
-                    }
                 }
             }
 
             when (selectedTab) {
                 0 -> {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(24.dp))
-                            .background(GlassSurface)
-                            .border(1.dp, GlassBorder, RoundedCornerShape(24.dp))
-                            .padding(18.dp),
-                        contentAlignment = Alignment.Center,
+                    Column(
+                        modifier = Modifier.verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Button(
-                                onClick = { submitEmergencyReport() },
-                                shape = CircleShape,
-                                colors = ButtonDefaults.buttonColors(containerColor = EmergencyRed),
-                                modifier = Modifier.size(130.dp),
-                            ) {
-                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                    Text("SOS", fontSize = 28.sp, fontWeight = FontWeight.Black, color = Color.White)
-                                    Text("SEND HELP", fontSize = 10.sp, color = Color(0xFFFECACA))
+                        // SOS Action Card
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(22.dp))
+                                .background(GlassSurface)
+                                .border(1.dp, GlassBorder, RoundedCornerShape(22.dp))
+                                .padding(16.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Button(
+                                    onClick = { submitEmergencyReport() },
+                                    shape = CircleShape,
+                                    colors = ButtonDefaults.buttonColors(containerColor = EmergencyRed),
+                                    modifier = Modifier.size(124.dp),
+                                ) {
+                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                        Text("SOS", fontSize = 26.sp, fontWeight = FontWeight.Black, color = Color.White)
+                                        Text("SEND HELP", fontSize = 10.sp, color = Color(0xFFFECACA))
+                                    }
+                                }
+                                Spacer(Modifier.height(8.dp))
+                                Text(gpsStatus, color = AccentSky, fontSize = 11.sp)
+                                Text(
+                                    text = if (fgServiceRunning && meshRunning) {
+                                        "Offline Mesh ACTIVE · ${peers.values.count { it.connected }} peer(s) connected"
+                                    } else {
+                                        "Offline Mesh IDLE — tap Grant Permissions to enable Nearby discovery"
+                                    },
+                                    color = if (meshRunning) AccentEmerald else AccentAmber,
+                                    fontSize = 11.sp,
+                                )
+                                Spacer(Modifier.height(6.dp))
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedButton(onClick = { permLauncher.launch(requiredPermissions) }) {
+                                        Text("Capture GPS & Start Mesh", color = Color.White, fontSize = 11.sp)
+                                    }
+                                    TextButton(onClick = { manualLocationMode = !manualLocationMode }) {
+                                        Text(
+                                            if (manualLocationMode) "Use GPS" else "Manual GPS",
+                                            color = AccentSky,
+                                            fontSize = 11.sp,
+                                        )
+                                    }
                                 }
                             }
-                            Spacer(Modifier.height(8.dp))
-                            Text(gpsStatus, color = AccentSky, fontSize = 11.sp)
-                            Text(
-                                text = if (fgServiceRunning && meshRunning) {
-                                    "Offline Mesh ACTIVE · ${peers.values.count { it.connected }} connected"
-                                } else {
-                                    "Offline Mesh IDLE — tap below to enable Nearby discovery"
-                                },
-                                color = if (meshRunning) AccentEmerald else AccentAmber,
-                                fontSize = 11.sp,
-                            )
-                            Spacer(Modifier.height(6.dp))
-                            OutlinedButton(onClick = { permLauncher.launch(requiredPermissions) }) {
-                                Text("Grant Permissions & Start P2P Mesh", color = Color.White, fontSize = 12.sp)
+                        }
+
+                        if (manualLocationMode) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedTextField(
+                                    value = manualLatText,
+                                    onValueChange = { manualLatText = it },
+                                    label = { Text("Latitude") },
+                                    modifier = Modifier.weight(1f),
+                                    singleLine = true,
+                                )
+                                OutlinedTextField(
+                                    value = manualLonText,
+                                    onValueChange = { manualLonText = it },
+                                    label = { Text("Longitude") },
+                                    modifier = Modifier.weight(1f),
+                                    singleLine = true,
+                                )
                             }
                         }
-                    }
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf("FLOOD", "MEDICAL", "FIRE", "EARTHQUAKE").forEach { type ->
-                            val active = incidentType == type
-                            OutlinedButton(
-                                onClick = { incidentType = type },
-                                modifier = Modifier.weight(1f),
-                                colors = ButtonDefaults.outlinedButtonColors(
-                                    containerColor = if (active) Color(0x3338BDF8) else Color.Transparent,
-                                    contentColor = Color.White,
-                                ),
-                            ) {
-                                Text(type.take(5), fontSize = 10.sp)
+                        Text("Incident Category", color = AccentMuted, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            EMERGENCY_CATEGORIES.forEach { (code, label) ->
+                                val active = incidentType == code
+                                OutlinedButton(
+                                    onClick = { incidentType = code },
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                        containerColor = if (active) Color(0x3338BDF8) else Color.Transparent,
+                                        contentColor = Color.White,
+                                    ),
+                                ) {
+                                    Text(label, fontSize = 11.sp)
+                                }
                             }
                         }
+
+                        OutlinedTextField(
+                            value = description,
+                            onValueChange = { description = it },
+                            label = { Text("Describe the emergency (linked to your account)") },
+                            modifier = Modifier.fillMaxWidth(),
+                            singleLine = false,
+                            maxLines = 3,
+                        )
+
+                        Button(
+                            onClick = { submitEmergencyReport() },
+                            colors = ButtonDefaults.buttonColors(containerColor = EmergencyRed),
+                            modifier = Modifier.fillMaxWidth().height(48.dp),
+                            shape = RoundedCornerShape(14.dp),
+                        ) {
+                            Text("Submit Emergency Report", fontWeight = FontWeight.Bold, color = Color.White)
+                        }
+
+                        Text(
+                            "Privacy: Location is collected only when you grant permission or enter manual coordinates for an emergency report.",
+                            color = AccentMuted,
+                            fontSize = 10.sp,
+                        )
+
+                        feedback?.let { Text(it, color = AccentEmerald, fontSize = 12.sp) }
                     }
-
-                    OutlinedTextField(
-                        value = description,
-                        onValueChange = { description = it },
-                        label = { Text("Describe the emergency (sent with your account)") },
-                        modifier = Modifier.fillMaxWidth(),
-                        singleLine = false,
-                        maxLines = 3,
-                    )
-
-                    Button(
-                        onClick = { submitEmergencyReport() },
-                        colors = ButtonDefaults.buttonColors(containerColor = EmergencyRed),
-                        modifier = Modifier.fillMaxWidth().height(48.dp),
-                        shape = RoundedCornerShape(14.dp),
-                    ) {
-                        Text("Submit Emergency Report", fontWeight = FontWeight.Bold, color = Color.White)
-                    }
-
-                    feedback?.let { Text(it, color = AccentEmerald, fontSize = 12.sp) }
                 }
 
                 1 -> {
@@ -417,127 +534,189 @@ fun AegisAppScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text("Emergency Alerts (${alerts.size})", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Button(onClick = {
-                                scope.launch {
-                                    val count = syncClient.fetchAndStoreActiveAlerts()
-                                    nearbyManager.forwardActiveAlertsToConnectedPeers()
-                                    feedback = if (count > 0) "Synced $count active alert(s) from server." else "No new server alerts (or offline)."
-                                }
-                            }) {
-                                Text("Refresh", fontSize = 11.sp)
+                        Button(onClick = {
+                            scope.launch {
+                                val count = syncClient.fetchAndStoreActiveAlerts()
+                                nearbyManager.forwardActiveAlertsToConnectedPeers()
+                                feedback = if (count > 0) "Synced $count active alert(s)." else "No new server alerts (or offline)."
                             }
+                        }) {
+                            Text("Refresh", fontSize = 11.sp)
                         }
                     }
                     feedback?.let { Text(it, color = AccentSky, fontSize = 11.sp) }
 
                     if (alerts.isEmpty()) {
                         Text(
-                            "No active emergency alerts stored. Alerts published by Command Centre appear here both online and via Nearby peer relay when offline.",
+                            "No active emergency alerts stored. Verified alerts published by Command Centre appear here both online and via Nearby peer relay when offline.",
                             color = AccentMuted,
                             fontSize = 12.sp,
                         )
                     } else {
                         LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             items(alerts, key = { it.alertId }) { alert ->
-                                AlertDiagnosticCard(alert = alert)
+                                AlertDiagnosticCard(
+                                    alert = alert,
+                                    highlighted = highlightedAlertId == alert.alertId,
+                                )
                             }
                         }
                     }
                 }
 
                 2 -> {
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = GlassSurface),
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text("Delivery Diagnostics", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                            Text(
-                                "Radio: ${if (meshRunning) "ACTIVE" else "IDLE"} (FG Service: ${if (fgServiceRunning) "ON" else "OFF"}) · Peers: ${peers.values.count { it.connected }}/${peers.size}",
-                                color = AccentSky,
-                                fontSize = 11.sp,
-                            )
-                            Text("Status: $meshStatus", color = Color(0xFFCBD5E1), fontSize = 11.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = { reportsSubTab = 0 },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (reportsSubTab == 0) AccentSky else GlassSurface,
+                            ),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("My Reports (${myReports.size})", fontSize = 11.sp, color = Color.White)
+                        }
+                        Button(
+                            onClick = { reportsSubTab = 1 },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (reportsSubTab == 1) AccentSky else GlassSurface,
+                            ),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("Sync Queue (${outbox.size})", fontSize = 11.sp, color = Color.White)
                         }
                     }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
                             onClick = {
                                 scope.launch {
                                     val outcome = syncClient.syncPendingBatch(manualTrigger = true)
-                                    feedback = outcome.message
+                                    val fetched = syncClient.fetchMySubmittedReports()
+                                    feedback = "${outcome.message} Loaded $fetched server report(s)."
                                 }
                             },
                             modifier = Modifier.weight(1f),
                         ) {
-                            Text("Retry Cloud Sync", fontSize = 12.sp)
+                            Text("Sync & Refresh", fontSize = 11.sp)
                         }
                         OutlinedButton(
                             onClick = { nearbyManager.triggerForwardToConnectedPeers() },
                             modifier = Modifier.weight(1f),
                         ) {
-                            Text("Retry Peer Relay", color = Color.White, fontSize = 12.sp)
+                            Text("Relay Offline Queue", color = Color.White, fontSize = 11.sp)
                         }
+                    }
+
+                    if (!internetOnline) {
+                        Text(
+                            "Offline mode: displaying locally cached reports & pending outbox.",
+                            color = AccentAmber,
+                            fontSize = 11.sp,
+                        )
                     }
                     feedback?.let { Text(it, color = AccentSky, fontSize = 11.sp) }
 
-                    LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        items(outbox, key = { it.messageId }) { item ->
-                            DiagnosticMessageCard(item = item, currentDeviceId = deviceId)
+                    if (reportsSubTab == 0) {
+                        if (myReports.isEmpty()) {
+                            Text(
+                                "No synced reports found for your account yet. Submitted reports appear here after server confirmation.",
+                                color = AccentMuted,
+                                fontSize = 12.sp,
+                            )
+                        } else {
+                            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                items(myReports, key = { it.incidentId }) { rep ->
+                                    CitizenReportCard(report = rep, isOffline = !internetOnline)
+                                }
+                            }
+                        }
+                    } else {
+                        if (outbox.isEmpty()) {
+                            Text("Local outbox is empty.", color = AccentMuted, fontSize = 12.sp)
+                        } else {
+                            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                items(outbox, key = { it.messageId }) { item ->
+                                    DiagnosticMessageCard(item = item, currentDeviceId = deviceId)
+                                }
+                            }
                         }
                     }
                 }
 
                 else -> {
-                    Text("Offline Peer-to-Peer Mesh", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                    Text(meshStatus, color = AccentSky, fontSize = 12.sp)
-                    Text(
-                        "Foreground Service: ${if (fgServiceRunning) "RUNNING (survives minimize/lock)" else "STOPPED"}",
-                        color = if (fgServiceRunning) AccentEmerald else AccentAmber,
-                        fontSize = 11.sp,
-                    )
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
-                            onClick = {
-                                if (meshRunning || fgServiceRunning) {
-                                    AegisMeshForegroundService.stop(context)
-                                } else {
-                                    permLauncher.launch(requiredPermissions)
+                    Column(
+                        modifier = Modifier.verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = GlassSurface),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth().border(1.dp, GlassBorder, RoundedCornerShape(14.dp)),
+                        ) {
+                            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text("Account Profile", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                Text("Name: ${user.fullName}", color = Color(0xFFE2E8F0), fontSize = 12.sp)
+                                Text("Username: @${user.username} · Role: ${user.role}", color = AccentMuted, fontSize = 11.sp)
+                                Text("Device ID: $deviceId", color = AccentMuted, fontSize = 11.sp)
+                                Spacer(Modifier.height(6.dp))
+                                OutlinedButton(
+                                    onClick = {
+                                        scope.launch {
+                                            syncClient.logout()
+                                            currentUser = null
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text("Sign Out", color = Color(0xFFF87171), fontWeight = FontWeight.Bold)
                                 }
-                            },
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Text(if (meshRunning || fgServiceRunning) "Stop P2P Radio" else "Start P2P Radio")
+                            }
                         }
-                        OutlinedButton(
-                            onClick = { nearbyManager.triggerForwardToConnectedPeers() },
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Text("Relay Queue & Alerts", color = Color.White, fontSize = 12.sp)
-                        }
-                    }
 
-                    Text("Connected / Discovered Peers (${peers.size})", color = AccentMuted, fontSize = 12.sp)
-                    if (peers.isEmpty()) {
+                        Text("Offline Peer-to-Peer Mesh (Nearby Connections)", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                        Text(meshStatus, color = AccentSky, fontSize = 12.sp)
                         Text(
-                            "No nearby AEGIS devices discovered yet. Discovery refreshes automatically (20s -> 40s -> 60s -> 120s) while pending SOS exist.",
-                            color = AccentMuted,
+                            "Foreground Service: ${if (fgServiceRunning) "RUNNING (survives minimize/lock)" else "STOPPED"}",
+                            color = if (fgServiceRunning) AccentEmerald else AccentAmber,
                             fontSize = 11.sp,
                         )
-                    } else {
-                        peers.values.forEach { p ->
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = {
+                                    if (meshRunning || fgServiceRunning) {
+                                        AegisMeshForegroundService.stop(context)
+                                    } else {
+                                        permLauncher.launch(requiredPermissions)
+                                    }
+                                },
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text(if (meshRunning || fgServiceRunning) "Stop P2P Radio" else "Start P2P Radio", fontSize = 12.sp)
+                            }
+                            OutlinedButton(
+                                onClick = { nearbyManager.triggerForwardToConnectedPeers() },
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text("Relay Queue & Alerts", color = Color.White, fontSize = 12.sp)
+                            }
+                        }
+
+                        Text("Connected / Discovered Peers (${peers.size})", color = AccentMuted, fontSize = 12.sp)
+                        if (peers.isEmpty()) {
                             Text(
-                                "• ${p.peerName} — ${if (p.connected) "CONNECTED" else "DISCOVERED"}",
-                                color = if (p.connected) AccentEmerald else AccentAmber,
-                                fontSize = 12.sp,
+                                "No nearby AEGIS devices discovered yet. Discovery uses bounded backoff (20s -> 40s -> 60s -> 120s) to conserve battery while pending SOS exist.",
+                                color = AccentMuted,
+                                fontSize = 11.sp,
                             )
+                        } else {
+                            peers.values.forEach { p ->
+                                Text(
+                                    "• ${p.peerName} — ${if (p.connected) "CONNECTED" else "DISCOVERED"}",
+                                    color = if (p.connected) AccentEmerald else AccentAmber,
+                                    fontSize = 12.sp,
+                                )
+                            }
                         }
                     }
                 }
@@ -685,7 +864,51 @@ private fun StatusPill(text: String, color: Color) {
 }
 
 @Composable
-private fun AlertDiagnosticCard(alert: AlertEntity) {
+private fun CitizenReportCard(report: CitizenReportEntity, isOffline: Boolean) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = GlassSurface),
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier.fillMaxWidth().border(1.dp, GlassBorder, RoundedCornerShape(14.dp)),
+    ) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "${report.incidentType.replace("_", " ")} · ${report.incidentId.take(8)}",
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 12.sp,
+                )
+                StatusPill(text = report.serverStatus, color = statusColor(report.serverStatus))
+            }
+            Text(report.description, color = Color(0xFFE2E8F0), fontSize = 11.sp)
+            Text(
+                "GPS: ${"%.4f".format(report.latitude)}, ${"%.4f".format(report.longitude)} · Severity: ${report.severity}",
+                color = AccentMuted,
+                fontSize = 10.sp,
+            )
+            if (report.assignedTeamSummary.isNotBlank()) {
+                Text(
+                    "Assigned Unit: ${report.assignedTeamSummary}",
+                    color = AccentSky,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+            Text(
+                "Submitted: ${report.createdAtUtc}" + if (isOffline) " (Cached offline)" else "",
+                color = AccentMuted,
+                fontSize = 10.sp,
+            )
+        }
+    }
+}
+
+@Composable
+private fun AlertDiagnosticCard(alert: AlertEntity, highlighted: Boolean = false) {
     val isPeer = alert.sourceChannel == "NEARBY_PEER"
     val sevColor = if (alert.severity == "EMERGENCY") Color(0xFFF87171) else AccentAmber
     Card(
@@ -693,7 +916,11 @@ private fun AlertDiagnosticCard(alert: AlertEntity) {
         shape = RoundedCornerShape(14.dp),
         modifier = Modifier
             .fillMaxWidth()
-            .border(1.dp, sevColor.copy(alpha = 0.45f), RoundedCornerShape(14.dp)),
+            .border(
+                if (highlighted) 2.dp else 1.dp,
+                if (highlighted) AccentSky else sevColor.copy(alpha = 0.45f),
+                RoundedCornerShape(14.dp),
+            ),
     ) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Row(
@@ -706,26 +933,24 @@ private fun AlertDiagnosticCard(alert: AlertEntity) {
             }
             Text(alert.description, color = Color(0xFFE2E8F0), fontSize = 11.sp)
             Text(
-                "Type: ${alert.recordClassification} · Area: ${alert.affectedArea.ifBlank { alert.regionCode }}",
+                "${formatClassificationLabel(alert.recordClassification)} · Area: ${alert.affectedArea.ifBlank { alert.regionCode }}",
                 color = AccentSky,
                 fontSize = 10.sp,
             )
             Text(
-                "Channel: ${if (isPeer) "OFFLINE NEARBY PEER" else "DIRECT SERVER"} · Status: ${alert.deliveryStatus}",
-                color = if (isPeer) AccentAmber else AccentEmerald,
+                "Channel: ${if (isPeer) "OFFLINE NEARBY PEER" else "DIRECT SERVER"} · ${
+                    if (alert.cryptographicallyVerified) "ECDSA P-256 VERIFIED" else "UNVERIFIED"
+                }",
+                color = if (alert.cryptographicallyVerified) AccentEmerald else AccentAmber,
                 fontSize = 10.sp,
                 fontWeight = FontWeight.SemiBold,
             )
             Text(
-                "Hops: ${alert.hopCount}/${alert.ttlHops} · Peer ACKs: ${alert.peerAckCount} · Signed: ${alert.signatureHmac.take(10)}...",
+                "Hops: ${alert.hopCount}/${alert.ttlHops} · Peer ACKs: ${alert.peerAckCount} · Source: ${alert.sourceName}",
                 color = AccentMuted,
                 fontSize = 10.sp,
             )
-            Text(
-                "Source: ${alert.sourceName} · Expires: ${alert.effectiveUntilUtc}",
-                color = AccentMuted,
-                fontSize = 10.sp,
-            )
+            Text("Expires: ${alert.effectiveUntilUtc}", color = AccentMuted, fontSize = 10.sp)
         }
     }
 }

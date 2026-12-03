@@ -118,6 +118,7 @@ class DisasterWarning(models.Model):
     effective_until = models.DateTimeField()
     ttl_hops = models.PositiveSmallIntegerField(default=5)
     signature_hmac = models.CharField(max_length=128, blank=True, default="")
+    signature_ecdsa = models.TextField(blank=True, default="")
     is_active = models.BooleanField(default=True, db_index=True)
     is_demo_data = models.BooleanField(default=False)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -148,9 +149,38 @@ class DisasterWarning(models.Model):
             return False
         return hmac.compare_digest(self.signature_hmac, candidate)
 
+    def canonical_alert_payload(self) -> str:
+        from core.alert_crypto import build_canonical_alert_payload
+
+        return build_canonical_alert_payload(
+            alert_id=str(self.id),
+            record_classification=self.record_classification,
+            hazard_type=self.hazard_type,
+            severity=self.severity,
+            title=self.title,
+            description=self.description,
+            affected_area=self.affected_area or self.region_code,
+            region_code=self.region_code,
+            source_name=self.source_name,
+            effective_until_iso=self.effective_until.isoformat(),
+            ttl_hops=self.ttl_hops,
+        )
+
+    def compute_ecdsa_signature(self) -> str:
+        from core.alert_crypto import sign_alert_payload
+
+        return sign_alert_payload(self.canonical_alert_payload())
+
+    def verify_ecdsa_signature(self, candidate_b64: str) -> bool:
+        from core.alert_crypto import verify_alert_signature
+
+        return verify_alert_signature(self.canonical_alert_payload(), candidate_b64)
+
     def save(self, *args, **kwargs):
         if not self.signature_hmac:
             self.signature_hmac = self.compute_hmac_signature()
+        if not self.signature_ecdsa:
+            self.signature_ecdsa = self.compute_ecdsa_signature()
         super().save(*args, **kwargs)
 
     def __str__(self) -> str:

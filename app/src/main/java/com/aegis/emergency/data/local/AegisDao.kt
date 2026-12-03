@@ -135,4 +135,14 @@ interface AegisDao {
 
     @Query("UPDATE alerts SET peerAckCount = peerAckCount + 1, deliveryStatus = 'ALERT_ACK_RECEIVED' WHERE alertId = :alertId")
     suspend fun incrementAlertPeerAck(alertId: String)
+
+    // --- Authenticated Citizen's Own Server Reports (Cached for Offline Viewing) ---
+    @Query("SELECT * FROM citizen_reports ORDER BY createdAtUtc DESC")
+    fun observeCitizenReports(): Flow<List<CitizenReportEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertCitizenReports(reports: List<CitizenReportEntity>)
+
+    @Query("DELETE FROM citizen_reports")
+    suspend fun clearCitizenReports()
 }

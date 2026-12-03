@@ -15,6 +15,7 @@ from core.auth import (
     MobileTokenRegisterCitizenView,
 )
 from core.monitoring_views import (
+    AlertPublicKeyView,
     AlertReceiptView,
     AlertVerifyView,
     NetworkProtocolSpecView,
@@ -41,6 +42,7 @@ urlpatterns = [
     path("monitoring/weather/", WeatherMonitoringView.as_view(), name="monitoring-weather"),
     path("monitoring/weather/refresh/", WeatherRefreshView.as_view(), name="monitoring-weather-refresh"),
     path("monitoring/alerts/", PublicAlertsView.as_view(), name="monitoring-alerts"),
+    path("monitoring/alerts/public-key/", AlertPublicKeyView.as_view(), name="monitoring-alerts-public-key"),
     path("monitoring/alerts/verify/", AlertVerifyView.as_view(), name="monitoring-alerts-verify"),
     path("monitoring/alerts/<uuid:alert_id>/receipt/", AlertReceiptView.as_view(), name="monitoring-alerts-receipt"),
     # Superuser-Only Admin User Management & Audit Trail

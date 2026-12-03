@@ -73,9 +73,28 @@ data class AlertEntity(
     val hopCount: Int = 0,
     val ttlHops: Int = 5,
     val hopTraceCsv: String = "",
-    val signatureHmac: String,
+    val signatureHmac: String = "",
+    val signatureEcdsa: String = "",
+    val cryptographicallyVerified: Boolean = false,
     val deliveryStatus: String = AlertDeliveryStatus.ALERT_STORED_LOCAL,
     val sourceChannel: String = "SERVER",
     val peerAckCount: Int = 0,
     val receivedAtEpochMs: Long = System.currentTimeMillis(),
+)
+
+/** Cached copy of the authenticated citizen's own server-tracked incident reports. */
+@Entity(tableName = "citizen_reports")
+data class CitizenReportEntity(
+    @PrimaryKey val incidentId: String,
+    val incidentType: String,
+    val description: String,
+    val latitude: Double,
+    val longitude: Double,
+    val severity: String,
+    val priorityScore: Int,
+    val serverStatus: String,
+    val source: String,
+    val assignedTeamSummary: String = "",
+    val createdAtUtc: String,
+    val syncedAtEpochMs: Long = System.currentTimeMillis(),
 )

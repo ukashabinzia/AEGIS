@@ -9,11 +9,13 @@ import com.aegis.emergency.data.auth.SecureAuthStorage
 import com.aegis.emergency.data.local.AegisDatabase
 import com.aegis.emergency.data.local.AlertDeliveryStatus
 import com.aegis.emergency.data.local.AlertEntity
+import com.aegis.emergency.data.local.CitizenReportEntity
 import com.aegis.emergency.data.local.DeliveryStatus
 import com.aegis.emergency.data.local.OutboxMessageEntity
 import com.aegis.emergency.notifications.AlertNotificationHelper
 import com.aegis.emergency.protocol.AegisAlertEnvelope
 import com.aegis.emergency.protocol.AegisEnvelope
+import com.aegis.emergency.protocol.AlertSignatureVerifier
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -31,6 +33,7 @@ import java.util.concurrent.TimeUnit
 object AegisPreferences {
     private const val PREFS_NAME = "aegis_device_prefs"
     private const val KEY_DEVICE_ID = "device_id"
+    private const val KEY_ALERT_PUBKEY_SPKI = "alert_pubkey_spki_b64"
 
     fun getOrCreateDeviceId(context: Context): String {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -43,6 +46,17 @@ object AegisPreferences {
 
     /** Permanent automatic backend URL configured via Android BuildConfig (no manual citizen setup). */
     fun getBackendUrl(): String = BuildConfig.API_BASE_URL.trimEnd('/')
+
+    fun getAlertPublicKeySpki(context: Context): String {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getString(KEY_ALERT_PUBKEY_SPKI, "") ?: ""
+    }
+
+    fun setAlertPublicKeySpki(context: Context, spkiB64: String) {
+        if (spkiB64.isBlank()) return
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putString(KEY_ALERT_PUBKEY_SPKI, spkiB64.trim()).apply()
+    }
 }
 
 enum class BackendReachability {
@@ -221,11 +235,89 @@ class BackendSyncClient(private val context: Context) {
             }
         }
         authStorage.clearSession()
+        AegisDatabase.getInstance(context).aegisDao().clearCitizenReports()
     }
 
-    /** Fetch active admin-issued signed alerts from backend and persist in Room for offline viewing & relay. */
+    /** Fetch & pin backend's ECDSA P-256 public key (SPKI Base64) for offline cryptographic verification. */
+    suspend fun fetchAndPinAlertPublicKey(): String = withContext(Dispatchers.IO) {
+        if (!hasActiveInternet()) return@withContext AegisPreferences.getAlertPublicKeySpki(context)
+        val req = Request.Builder()
+            .url("${AegisPreferences.getBackendUrl()}/monitoring/alerts/public-key/")
+            .get()
+            .build()
+        return@withContext try {
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use AegisPreferences.getAlertPublicKeySpki(context)
+                val json = JSONObject(resp.body?.string() ?: "{}")
+                val pubKey = json.optString("public_key_spki_b64", "")
+                if (pubKey.isNotBlank()) {
+                    AegisPreferences.setAlertPublicKeySpki(context, pubKey)
+                }
+                pubKey.ifBlank { AegisPreferences.getAlertPublicKeySpki(context) }
+            }
+        } catch (_: Exception) {
+            AegisPreferences.getAlertPublicKeySpki(context)
+        }
+    }
+
+    /** Fetch authenticated citizen's own server-tracked reports (strictly ownership-filtered by backend). */
+    suspend fun fetchMySubmittedReports(): Int = withContext(Dispatchers.IO) {
+        if (!hasActiveInternet() || authStorage.getToken().isNullOrBlank()) return@withContext 0
+        val dao = AegisDatabase.getInstance(context).aegisDao()
+        val req = Request.Builder()
+            .url("${AegisPreferences.getBackendUrl()}/incidents/")
+            .withAuthHeader()
+            .get()
+            .build()
+        return@withContext try {
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use 0
+                _reachability.value = BackendReachability.REACHABLE
+                val root = JSONObject(resp.body?.string() ?: "{}")
+                val results = root.optJSONArray("results") ?: JSONArray()
+                val nowMs = System.currentTimeMillis()
+                val entities = buildList {
+                    for (i in 0 until results.length()) {
+                        val obj = results.getJSONObject(i)
+                        val activeAsn = obj.optJSONObject("active_assignment")
+                        val teamSummary = if (activeAsn != null) {
+                            val code = activeAsn.optString("team_code", "")
+                            val st = activeAsn.optString("status", "")
+                            val stName = activeAsn.optString("station_name", "")
+                            if (stName.isNotBlank()) "$code ($st · $stName)" else "$code ($st)"
+                        } else {
+                            ""
+                        }
+                        add(
+                            CitizenReportEntity(
+                                incidentId = obj.getString("id"),
+                                incidentType = obj.optString("incident_type", "OTHER"),
+                                description = obj.optString("description", ""),
+                                latitude = obj.optDouble("latitude", 0.0),
+                                longitude = obj.optDouble("longitude", 0.0),
+                                severity = obj.optString("severity", "MEDIUM"),
+                                priorityScore = obj.optInt("priority_score", 50),
+                                serverStatus = obj.optString("status", "REPORTED"),
+                                source = obj.optString("source", "ONLINE"),
+                                assignedTeamSummary = teamSummary,
+                                createdAtUtc = obj.optString("created_at", ""),
+                                syncedAtEpochMs = nowMs,
+                            )
+                        )
+                    }
+                }
+                dao.upsertCitizenReports(entities)
+                entities.size
+            }
+        } catch (_: Exception) {
+            0
+        }
+    }
+
+    /** Fetch active admin-issued signed alerts from backend, verify ECDSA signature, and persist in Room. */
     suspend fun fetchAndStoreActiveAlerts(): Int = withContext(Dispatchers.IO) {
         if (!hasActiveInternet()) return@withContext 0
+        val pubKey = fetchAndPinAlertPublicKey()
         val dao = AegisDatabase.getInstance(context).aegisDao()
         val deviceId = AegisPreferences.getOrCreateDeviceId(context)
         val req = Request.Builder()
@@ -247,7 +339,8 @@ class BackendSyncClient(private val context: Context) {
                 for (i in 0 until results.length()) {
                     val item = results.getJSONObject(i)
                     val alertId = item.getString("id")
-                    val sig = item.optString("signature_hmac", "")
+                    val sigHmac = item.optString("signature_hmac", "")
+                    val sigEcdsa = item.optString("signature_ecdsa", "")
                     val alreadyStored = dao.hasAlert(alertId)
                     val entity = AlertEntity(
                         alertId = alertId,
@@ -264,7 +357,25 @@ class BackendSyncClient(private val context: Context) {
                         hopCount = 0,
                         ttlHops = item.optInt("ttl_hops", 5),
                         hopTraceCsv = deviceId,
-                        signatureHmac = sig,
+                        signatureHmac = sigHmac,
+                        signatureEcdsa = sigEcdsa,
+                        cryptographicallyVerified = AlertSignatureVerifier.verify(
+                            canonicalPayload = AlertSignatureVerifier.buildCanonicalPayload(
+                                alertId = alertId,
+                                recordClassification = item.optString("record_classification", "INTERNAL_ALERT"),
+                                hazardType = item.optString("hazard_type", "PUBLIC_SAFETY"),
+                                severity = item.optString("severity", "WARNING"),
+                                title = item.getString("title"),
+                                description = item.getString("description"),
+                                affectedArea = item.optString("affected_area", item.optString("region_code", "")),
+                                regionCode = item.optString("region_code", ""),
+                                sourceName = item.optString("source_name", "AEGIS Operations"),
+                                effectiveUntilUtc = item.getString("effective_until"),
+                                ttlHops = item.optInt("ttl_hops", 5),
+                            ),
+                            signatureEcdsaB64 = sigEcdsa,
+                            publicKeySpkiB64 = pubKey,
+                        ),
                         deliveryStatus = AlertDeliveryStatus.ALERT_RECEIVED_SERVER,
                         sourceChannel = "SERVER",
                     )
@@ -285,7 +396,7 @@ class BackendSyncClient(private val context: Context) {
                             alertId = alertId,
                             eventType = AlertDeliveryStatus.ALERT_RECEIVED_SERVER,
                             hopCount = 0,
-                            detail = "Fetched signed alert directly from AEGIS backend.",
+                            detail = "Fetched ECDSA-signed alert directly from AEGIS backend.",
                         )
                     }
                     stored++
@@ -607,4 +718,5 @@ fun AlertEntity.toAlertEnvelope(): AegisAlertEnvelope = AegisAlertEnvelope(
     ttlHops = ttlHops,
     hopTrace = hopTraceCsv.split(",").filter { it.isNotBlank() },
     signatureHmac = signatureHmac,
+    signatureEcdsa = signatureEcdsa,
 )

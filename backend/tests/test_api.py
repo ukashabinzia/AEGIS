@@ -596,9 +596,30 @@ class AegisBackendApiTests(TestCase):
         alert = pub_res.json()
         self.assertEqual(alert["record_classification"], "INTERNAL_ALERT")
         self.assertEqual(len(alert["signature_hmac"]), 64)
+        self.assertTrue(len(alert["signature_ecdsa"]) > 40)
+
+        # Public key endpoint returns X.509 SPKI public key (never private key)
+        anon = APIClient()
+        pk_res = anon.get("/api/v1/monitoring/alerts/public-key/")
+        self.assertEqual(pk_res.status_code, 200)
+        self.assertEqual(pk_res.json()["algorithm"], "SHA256withECDSA")
+        self.assertTrue(len(pk_res.json()["public_key_spki_b64"]) > 60)
+
+        # Verify valid vs tampered ECDSA signature
+        ok_ecdsa = anon.post(
+            "/api/v1/monitoring/alerts/verify/",
+            {"alert_id": alert["id"], "signature_ecdsa": alert["signature_ecdsa"]},
+            format="json",
+        )
+        self.assertTrue(ok_ecdsa.json()["verified"])
+        bad_ecdsa = anon.post(
+            "/api/v1/monitoring/alerts/verify/",
+            {"alert_id": alert["id"], "signature_ecdsa": "AAAA"},
+            format="json",
+        )
+        self.assertFalse(bad_ecdsa.json()["verified"])
 
         # Verify valid vs tampered HMAC signature
-        anon = APIClient()
         ok_verify = anon.post(
             "/api/v1/monitoring/alerts/verify/",
             {"alert_id": alert["id"], "signature_hmac": alert["signature_hmac"]},

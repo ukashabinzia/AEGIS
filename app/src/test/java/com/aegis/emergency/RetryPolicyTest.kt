@@ -6,13 +6,19 @@ import com.aegis.emergency.notifications.AlertNotificationHelper
 import com.aegis.emergency.p2p.NearbyRelayManager
 import com.aegis.emergency.protocol.AegisAlertEnvelope
 import com.aegis.emergency.protocol.AegisEnvelope
-import java.time.Instant
-import java.time.temporal.ChronoUnit
+import com.aegis.emergency.protocol.AlertSignatureVerifier
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.nio.charset.StandardCharsets
+import java.security.KeyPairGenerator
+import java.security.Signature
+import java.security.spec.ECGenParameterSpec
+import java.time.Instant
+import java.time.temporal.ChronoUnit
+import java.util.Base64
 
 class RetryPolicyTest {
 
@@ -65,15 +71,19 @@ class RetryPolicyTest {
     }
 
     @Test
-    fun alertEnvelope_rejectsUnsignedOrExpiredAlerts_andEnforcesTtl() {
-        val validSig = "a".repeat(64)
+    fun alertEnvelope_cryptographicallyVerifiesEcdsaP256_andRejectsTamperingOrExpiry() {
+        val kpg = KeyPairGenerator.getInstance("EC").apply {
+            initialize(ECGenParameterSpec("secp256r1"))
+        }
+        val keyPair = kpg.generateKeyPair()
+        val pubSpkiB64 = Base64.getEncoder().encodeToString(keyPair.public.encoded)
         val futureExpiry = Instant.now().plus(6, ChronoUnit.HOURS).toString()
         val pastExpiry = Instant.now().minus(1, ChronoUnit.HOURS).toString()
 
-        val validAlert = AegisAlertEnvelope(
-            alertId = "alert-1",
+        val unsignedAlert = AegisAlertEnvelope(
+            alertId = "alert-ecdsa-1",
             title = "Flash Flood Warning",
-            description = "Move to higher ground.",
+            description = "Move to higher ground immediately.",
             hazardType = "FLASH_FLOOD",
             severity = "EMERGENCY",
             recordClassification = "INTERNAL_ALERT",
@@ -83,30 +93,45 @@ class RetryPolicyTest {
             effectiveFromUtc = Instant.now().toString(),
             effectiveUntilUtc = futureExpiry,
             hopCount = 0,
-            ttlHops = 2,
+            ttlHops = 3,
             hopTrace = listOf("android-phoneB"),
-            signatureHmac = validSig,
         )
-        assertTrue(validAlert.hasValidSignatureFormat())
-        assertTrue(validAlert.canForwardTo("android-phoneA"))
-        assertFalse(validAlert.canForwardTo("android-phoneB"))
+        val signer = Signature.getInstance("SHA256withECDSA").apply {
+            initSign(keyPair.private)
+            update(unsignedAlert.canonicalPayload().toByteArray(StandardCharsets.UTF_8))
+        }
+        val validSigB64 = Base64.getEncoder().encodeToString(signer.sign())
+        val signedAlert = unsignedAlert.copy(signatureEcdsa = validSigB64)
 
-        val unsignedAlert = validAlert.copy(signatureHmac = "forged")
-        assertFalse(unsignedAlert.hasValidSignatureFormat())
-        assertFalse(unsignedAlert.canForwardTo("android-phoneA"))
+        // Authentic ECDSA signature verifies cleanly and allows forwarding to unseen peer
+        assertTrue(signedAlert.verifyCryptographicSignature(pubSpkiB64))
+        assertTrue(signedAlert.canForwardTo("android-phoneA", pubSpkiB64))
+        assertFalse(signedAlert.canForwardTo("android-phoneB", pubSpkiB64))
 
-        val expiredAlert = validAlert.copy(effectiveUntilUtc = pastExpiry)
+        // Tampering with title, severity, or classification MUST fail cryptographic verification
+        val tamperedTitle = signedAlert.copy(title = "Forged Evacuation Order")
+        assertFalse(tamperedTitle.verifyCryptographicSignature(pubSpkiB64))
+        assertFalse(tamperedTitle.canForwardTo("android-phoneA", pubSpkiB64))
+
+        val tamperedClass = signedAlert.copy(recordClassification = "OFFICIAL_WARNING")
+        assertFalse(tamperedClass.verifyCryptographicSignature(pubSpkiB64))
+
+        // Expired alert MUST not be forwarded even if signature was originally valid
+        val expiredAlert = signedAlert.copy(effectiveUntilUtc = pastExpiry)
         assertTrue(expiredAlert.isExpired())
-        assertFalse(expiredAlert.canForwardTo("android-phoneA"))
+        assertFalse(expiredAlert.canForwardTo("android-phoneA", pubSpkiB64))
+
+        // Wrong public key MUST fail verification
+        val otherKeyPair = kpg.generateKeyPair()
+        val wrongPubB64 = Base64.getEncoder().encodeToString(otherKeyPair.public.encoded)
+        assertFalse(AlertSignatureVerifier.verify(signedAlert.canonicalPayload(), validSigB64, wrongPubB64))
     }
 
     @Test
     fun alertNotification_deduplicatesAndSkipsExpiredOrAlreadyStoredAlerts() {
         AlertNotificationHelper.clearSessionCacheForTests()
         assertTrue(AlertNotificationHelper.shouldNotify("alert-notif-1", alreadyStoredInRoom = false, isExpired = false))
-        // Duplicate alertId must not trigger a second notification
         assertFalse(AlertNotificationHelper.shouldNotify("alert-notif-1", alreadyStoredInRoom = false, isExpired = false))
-        // Already stored in Room or expired must not notify
         assertFalse(AlertNotificationHelper.shouldNotify("alert-notif-2", alreadyStoredInRoom = true, isExpired = false))
         assertFalse(AlertNotificationHelper.shouldNotify("alert-notif-3", alreadyStoredInRoom = false, isExpired = true))
     }

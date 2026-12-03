@@ -366,6 +366,7 @@ class NearbyRelayManager private constructor(private val context: Context) {
     private suspend fun forwardActiveAlertsToPeer(endpointId: String) {
         val dao = AegisDatabase.getInstance(context).aegisDao()
         val peerName = _peers.value[endpointId]?.peerName?.removePrefix("AEGIS:") ?: endpointId
+        val pubKey = AegisPreferences.getAlertPublicKeySpki(context)
         val activeAlerts = dao.getActiveAlertsForRelay()
         for (alert in activeAlerts) {
             val env = alert.toAlertEnvelope()
@@ -373,7 +374,7 @@ class NearbyRelayManager private constructor(private val context: Context) {
                 dao.updateAlertStatus(alert.alertId, AlertDeliveryStatus.ALERT_EXPIRED)
                 continue
             }
-            if (!env.canForwardTo(peerName)) continue
+            if (!env.canForwardTo(peerName, pubKey)) continue
             val wireBytes = env.toWireJson().toByteArray(StandardCharsets.UTF_8)
             connectionsClient.sendPayload(endpointId, Payload.fromBytes(wireBytes))
             dao.updateAlertStatus(alert.alertId, AlertDeliveryStatus.ALERT_FORWARDED)
@@ -382,7 +383,7 @@ class NearbyRelayManager private constructor(private val context: Context) {
                 eventType = AlertDeliveryStatus.ALERT_FORWARDED,
                 hopCount = env.hopCount,
                 viaPeerDeviceId = peerName,
-                detail = "Forwarded signed alert via Nearby Connections to $peerName.",
+                detail = "Forwarded ECDSA-verified alert via Nearby Connections to $peerName.",
             )
         }
     }
@@ -500,6 +501,12 @@ class NearbyRelayManager private constructor(private val context: Context) {
         if (frameType == "ALERT_ENVELOPE") {
             val incomingAlert = AegisAlertEnvelope.fromWireJson(raw) ?: return
             if (incomingAlert.isExpired()) return
+            // Cryptographic asymmetric ECDSA P-256 verification using pinned backend public key
+            val pubKey = AegisPreferences.getAlertPublicKeySpki(context)
+            if (!incomingAlert.verifyCryptographicSignature(pubKey)) {
+                _statusText.value = "Rejected unverified/tampered alert ${incomingAlert.alertId.take(8)} from peer"
+                return
+            }
             if (dao.hasAlert(incomingAlert.alertId)) {
                 val ack = AegisAlertEnvelope.buildAlertAckJson(incomingAlert.alertId, localDeviceId)
                 connectionsClient.sendPayload(endpointId, Payload.fromBytes(ack.toByteArray(StandardCharsets.UTF_8)))
@@ -525,6 +532,8 @@ class NearbyRelayManager private constructor(private val context: Context) {
                     ttlHops = relayedAlert.ttlHops,
                     hopTraceCsv = relayedAlert.hopTrace.joinToString(","),
                     signatureHmac = relayedAlert.signatureHmac,
+                    signatureEcdsa = relayedAlert.signatureEcdsa,
+                    cryptographicallyVerified = true,
                     deliveryStatus = AlertDeliveryStatus.ALERT_PEER_RECEIVED,
                     sourceChannel = "NEARBY_PEER",
                 )

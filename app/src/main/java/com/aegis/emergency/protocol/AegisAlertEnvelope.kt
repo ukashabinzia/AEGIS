@@ -6,8 +6,8 @@ import java.time.Instant
 
 /**
  * Signed AEGIS-DTN-1.0 Alert Envelope for online + offline Nearby Connections store-and-forward.
- * Carries server-generated HMAC-SHA256 `signatureHmac` so arbitrary nearby peers cannot forge
- * or impersonate administrator-issued emergency alerts.
+ * Carries asymmetric ECDSA P-256 `signatureEcdsa` (verified cryptographically using ONLY the
+ * backend's public key so arbitrary nearby peers cannot forge or tamper with admin alerts).
  */
 data class AegisAlertEnvelope(
     val alertId: String,
@@ -24,7 +24,8 @@ data class AegisAlertEnvelope(
     val hopCount: Int = 0,
     val ttlHops: Int = 5,
     val hopTrace: List<String> = emptyList(),
-    val signatureHmac: String,
+    val signatureHmac: String = "",
+    val signatureEcdsa: String = "",
 ) {
     fun isExpired(now: Instant = Instant.now()): Boolean {
         return try {
@@ -34,14 +35,33 @@ data class AegisAlertEnvelope(
         }
     }
 
-    /** Basic structural authenticity guard: requires 64-char server HMAC-SHA256 hex digest. */
-    fun hasValidSignatureFormat(): Boolean {
-        return signatureHmac.length == 64 && signatureHmac.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+    fun canonicalPayload(): String = AlertSignatureVerifier.buildCanonicalPayload(
+        alertId = alertId,
+        recordClassification = recordClassification,
+        hazardType = hazardType,
+        severity = severity,
+        title = title,
+        description = description,
+        affectedArea = affectedArea,
+        regionCode = regionCode,
+        sourceName = sourceName,
+        effectiveUntilUtc = effectiveUntilUtc,
+        ttlHops = ttlHops,
+    )
+
+    /** Real asymmetric ECDSA P-256 verification using the pinned backend public key. */
+    fun verifyCryptographicSignature(publicKeySpkiB64: String): Boolean {
+        if (signatureEcdsa.isBlank() || publicKeySpkiB64.isBlank()) return false
+        return AlertSignatureVerifier.verify(
+            canonicalPayload = canonicalPayload(),
+            signatureEcdsaB64 = signatureEcdsa,
+            publicKeySpkiB64 = publicKeySpkiB64,
+        )
     }
 
-    fun canForwardTo(peerDeviceId: String): Boolean {
+    fun canForwardTo(peerDeviceId: String, publicKeySpkiB64: String): Boolean {
         return !isExpired() &&
-            hasValidSignatureFormat() &&
+            verifyCryptographicSignature(publicKeySpkiB64) &&
             hopCount < ttlHops &&
             !hopTrace.contains(peerDeviceId)
     }
@@ -72,6 +92,7 @@ data class AegisAlertEnvelope(
             put("ttl_hops", ttlHops)
             put("hop_trace", traceArr)
             put("signature_hmac", signatureHmac)
+            put("signature_ecdsa", signatureEcdsa)
         }.toString()
     }
 
@@ -94,7 +115,9 @@ data class AegisAlertEnvelope(
                 val trace = buildList {
                     for (i in 0 until traceArr.length()) add(traceArr.getString(i))
                 }
-                val env = AegisAlertEnvelope(
+                val sigEcdsa = obj.optString("signature_ecdsa", "")
+                if (sigEcdsa.isBlank()) return null
+                AegisAlertEnvelope(
                     alertId = obj.getString("alert_id"),
                     title = obj.getString("title"),
                     description = obj.getString("description"),
@@ -110,9 +133,8 @@ data class AegisAlertEnvelope(
                     ttlHops = obj.optInt("ttl_hops", 5),
                     hopTrace = trace,
                     signatureHmac = obj.optString("signature_hmac", ""),
+                    signatureEcdsa = sigEcdsa,
                 )
-                if (!env.hasValidSignatureFormat()) return null
-                env
             } catch (_: Exception) {
                 null
             }

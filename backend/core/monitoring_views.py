@@ -90,12 +90,20 @@ class DisasterWarningSerializer(serializers.ModelSerializer):
             "effective_until",
             "ttl_hops",
             "signature_hmac",
+            "signature_ecdsa",
             "is_active",
             "is_demo_data",
             "delivery_summary",
             "created_at",
         ]
-        read_only_fields = ["id", "signature_hmac", "issued_by_username", "delivery_summary", "created_at"]
+        read_only_fields = [
+            "id",
+            "signature_hmac",
+            "signature_ecdsa",
+            "issued_by_username",
+            "delivery_summary",
+            "created_at",
+        ]
 
     def get_delivery_summary(self, obj) -> dict:
         receipts = obj.delivery_receipts.all()
@@ -227,9 +235,10 @@ class PublicAlertsView(APIView):
         serializer = DisasterWarningSerializer(data=data)
         serializer.is_valid(raise_exception=True)
         alert = serializer.save(is_active=True, issued_by=request.user)
-        # Recompute canonical HMAC signature with persisted UUID
+        # Recompute canonical HMAC and asymmetric ECDSA P-256 signatures with persisted UUID
         alert.signature_hmac = alert.compute_hmac_signature()
-        alert.save(update_fields=["signature_hmac"])
+        alert.signature_ecdsa = alert.compute_ecdsa_signature()
+        alert.save(update_fields=["signature_hmac", "signature_ecdsa"])
 
         AlertDeliveryReceipt.objects.create(
             alert=alert,
@@ -262,15 +271,32 @@ class AlertReceiptView(APIView):
         )
 
 
+class AlertPublicKeyView(APIView):
+    """GET /api/v1/monitoring/alerts/public-key/ — returns ECDSA P-256 SPKI public key for offline verification."""
+
+    def get(self, request):
+        from core.alert_crypto import get_public_key_spki_b64
+
+        return Response(
+            {
+                "algorithm": "SHA256withECDSA",
+                "curve": "P-256",
+                "public_key_spki_b64": get_public_key_spki_b64(),
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
 class AlertVerifyView(APIView):
-    """POST /api/v1/monitoring/alerts/verify/ — verify HMAC authenticity & active status of offline-received alert."""
+    """POST /api/v1/monitoring/alerts/verify/ — verify ECDSA/HMAC authenticity & active status of offline alert."""
 
     def post(self, request):
         alert_id = str(request.data.get("alert_id", "")).strip()
+        signature_ecdsa = str(request.data.get("signature_ecdsa", "")).strip()
         signature_hmac = str(request.data.get("signature_hmac", "")).strip()
-        if not alert_id or not signature_hmac:
+        if not alert_id or (not signature_ecdsa and not signature_hmac):
             return Response(
-                {"verified": False, "detail": "alert_id and signature_hmac are required."},
+                {"verified": False, "detail": "alert_id and signature_ecdsa (or signature_hmac) are required."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
         alert = DisasterWarning.objects.filter(id=alert_id).first()
@@ -279,7 +305,11 @@ class AlertVerifyView(APIView):
                 {"verified": False, "status": "UNKNOWN_ALERT"},
                 status=status.HTTP_200_OK,
             )
-        valid_sig = alert.verify_hmac_signature(signature_hmac)
+        valid_sig = (
+            alert.verify_ecdsa_signature(signature_ecdsa)
+            if signature_ecdsa
+            else alert.verify_hmac_signature(signature_hmac)
+        )
         is_expired = alert.effective_until < timezone.now() or not alert.is_active
         return Response(
             {

@@ -8,8 +8,13 @@ import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
-    entities = [OutboxMessageEntity::class, SeenMessageEntity::class, AlertEntity::class],
-    version = 3,
+    entities = [
+        OutboxMessageEntity::class,
+        SeenMessageEntity::class,
+        AlertEntity::class,
+        CitizenReportEntity::class,
+    ],
+    version = 4,
     exportSchema = false,
 )
 abstract class AegisDatabase : RoomDatabase() {
@@ -62,6 +67,31 @@ abstract class AegisDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE alerts ADD COLUMN signatureEcdsa TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE alerts ADD COLUMN cryptographicallyVerified INTEGER NOT NULL DEFAULT 0")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS citizen_reports (
+                        incidentId TEXT NOT NULL PRIMARY KEY,
+                        incidentType TEXT NOT NULL,
+                        description TEXT NOT NULL,
+                        latitude REAL NOT NULL,
+                        longitude REAL NOT NULL,
+                        severity TEXT NOT NULL,
+                        priorityScore INTEGER NOT NULL,
+                        serverStatus TEXT NOT NULL,
+                        source TEXT NOT NULL,
+                        assignedTeamSummary TEXT NOT NULL DEFAULT '',
+                        createdAtUtc TEXT NOT NULL,
+                        syncedAtEpochMs INTEGER NOT NULL DEFAULT 0
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         fun getInstance(context: Context): AegisDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -69,7 +99,7 @@ abstract class AegisDatabase : RoomDatabase() {
                     AegisDatabase::class.java,
                     "aegis_offline_dtn.db",
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                     .build()
                     .also { INSTANCE = it }
             }

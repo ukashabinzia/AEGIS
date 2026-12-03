@@ -23,14 +23,15 @@ android {
     val configuredApiUrl = (project.findProperty("AEGIS_API_BASE_URL") as String?)
         ?.trim()
         ?.trimEnd('/')
+    val prodApiUrl = "https://aegis-emergency-response-zu5k.onrender.com/api/v1"
 
     buildTypes {
         debug {
-            val debugUrl = configuredApiUrl ?: "http://10.0.2.2:8000/api/v1"
+            val debugUrl = configuredApiUrl ?: prodApiUrl
             buildConfigField("String", "API_BASE_URL", "\"$debugUrl\"")
         }
         release {
-            val releaseUrl = configuredApiUrl ?: "https://aegis-api-production.run.app/api/v1"
+            val releaseUrl = configuredApiUrl ?: prodApiUrl
             buildConfigField("String", "API_BASE_URL", "\"$releaseUrl\"")
             optimization {
                 enable = false
