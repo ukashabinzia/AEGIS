@@ -307,15 +307,37 @@ class TeamAssignmentListCreateView(APIView):
         data = serializer.validated_data
 
         incident = get_object_or_404(Incident, pk=data["incident_id"])
-        team = get_object_or_404(RescueTeam, pk=data["team_id"])
+        team = get_object_or_404(
+            RescueTeam.objects.select_for_update().select_related("station"),
+            pk=data["team_id"],
+        )
+        if team.station is not None and not team.station.is_active:
+            return Response(
+                {
+                    "detail": (
+                        f"Station '{team.station.name}' is INACTIVE. "
+                        f"Team {team.team_code} cannot be deployed from an inactive station."
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         if team.availability_status != RescueTeam.AvailabilityStatus.AVAILABLE:
             return Response(
                 {
                     "detail": (
                         f"Team {team.team_code} is currently {team.availability_status} "
-                        "and cannot be assigned until its current assignment is completed."
+                        "and cannot be assigned until it becomes AVAILABLE."
                     )
                 },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if TeamAssignment.objects.filter(
+            incident=incident,
+            team=team,
+            status__in=TeamAssignment.ACTIVE_STATUSES,
+        ).exists():
+            return Response(
+                {"detail": f"Team {team.team_code} is already actively deployed to this incident."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
@@ -380,36 +402,54 @@ class TeamAssignmentCompleteView(APIView):
             assignment.notes = notes
         assignment.save(update_fields=["status", "completed_at", "notes"])
 
-        # Release team back to AVAILABLE only upon actual completion
+        # Release ONLY this team back to AVAILABLE; resolve incident if no other active teams remain
         team = assignment.team
         team.availability_status = RescueTeam.AvailabilityStatus.AVAILABLE
         team.save(update_fields=["availability_status", "updated_at"])
 
-        # Mark incident resolved and log audit trail
         incident = assignment.incident
-        prev_status = incident.status
-        incident.status = Incident.Status.RESOLVED
-        priority = calculate_incident_priority(
-            incident_type=incident.incident_type,
-            reported_urgency=incident.severity,
-            report_count=incident.report_count,
-            is_active=False,
-        )
-        incident.severity = priority.severity
-        incident.priority_score = priority.score
-        incident.save(update_fields=["status", "severity", "priority_score", "updated_at"])
-
-        IncidentStatusHistory.objects.create(
+        remaining_active = TeamAssignment.objects.filter(
             incident=incident,
-            previous_status=prev_status,
-            new_status=Incident.Status.RESOLVED,
-            changed_by=request.user.username,
-            reason=notes or f"Assignment completed by {team.team_code}; team returned to AVAILABLE.",
-        )
+            status__in=TeamAssignment.ACTIVE_STATUSES,
+        ).exclude(pk=assignment.pk).count()
+
+        prev_status = incident.status
+        if remaining_active == 0:
+            incident.status = Incident.Status.RESOLVED
+            priority = calculate_incident_priority(
+                incident_type=incident.incident_type,
+                reported_urgency=incident.severity,
+                report_count=incident.report_count,
+                is_active=False,
+            )
+            incident.severity = priority.severity
+            incident.priority_score = priority.score
+            incident.save(update_fields=["status", "severity", "priority_score", "updated_at"])
+
+            IncidentStatusHistory.objects.create(
+                incident=incident,
+                previous_status=prev_status,
+                new_status=Incident.Status.RESOLVED,
+                changed_by=request.user.username,
+                reason=notes or f"Assignment completed by {team.team_code}; team returned to AVAILABLE.",
+            )
+            detail_msg = f"Assignment completed. Incident resolved and {team.team_code} is now AVAILABLE."
+        else:
+            IncidentStatusHistory.objects.create(
+                incident=incident,
+                previous_status=prev_status,
+                new_status=prev_status,
+                changed_by=request.user.username,
+                reason=notes or f"Released {team.team_code} back to AVAILABLE ({remaining_active} other team(s) still deployed).",
+            )
+            detail_msg = (
+                f"Released {team.team_code} back to AVAILABLE. "
+                f"{remaining_active} other team(s) remain deployed on this incident."
+            )
 
         return Response(
             {
-                "detail": f"Assignment completed. Incident resolved and {team.team_code} is now AVAILABLE.",
+                "detail": detail_msg,
                 "assignment": TeamAssignmentSerializer(assignment).data,
             },
             status=status.HTTP_200_OK,

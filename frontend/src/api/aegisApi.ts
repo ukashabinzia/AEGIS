@@ -103,16 +103,52 @@ export const aegisApi = {
     }),
 
   // Teams, Recommendations & Assignments (Admin)
-  listTeams: (params?: { availability_status?: string; team_type?: string }) => {
+  listTeams: (params?: { availability_status?: string; team_type?: string; station_id?: string }) => {
     const query = new URLSearchParams();
     if (params?.availability_status)
       query.set("availability_status", params.availability_status);
     if (params?.team_type) query.set("team_type", params.team_type);
+    if (params?.station_id) query.set("station_id", params.station_id);
     const qs = query.toString();
     return apiRequest<PaginatedResponse<RescueTeamItem>>(
       `/teams/${qs ? `?${qs}` : ""}`
     );
   },
+  createTeam: (payload: {
+    team_code: string;
+    name: string;
+    team_type: string;
+    availability_status?: string;
+    personnel_count?: number;
+    contact_info?: string;
+    station: string;
+    current_latitude?: number;
+    current_longitude?: number;
+  }) =>
+    apiRequest<RescueTeamItem>("/teams/", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateTeam: (
+    id: string,
+    payload: Partial<{
+      team_code: string;
+      name: string;
+      team_type: string;
+      availability_status: string;
+      personnel_count: number;
+      contact_info: string;
+      station: string;
+    }>
+  ) =>
+    apiRequest<RescueTeamItem>(`/teams/${id}/`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  deleteTeam: (id: string) =>
+    apiRequest<{ detail: string }>(`/teams/${id}/`, {
+      method: "DELETE",
+    }),
   listRecommendations: (approvalStatus = "ALL") =>
     apiRequest<PaginatedResponse<RescueRecommendationItem>>(
       `/recommendations/?approval_status=${encodeURIComponent(approvalStatus)}`

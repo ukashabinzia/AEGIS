@@ -15,10 +15,11 @@ class RescueTeamListCreateView(generics.ListCreateAPIView):
     serializer_class = RescueTeamSerializer
 
     def get_queryset(self):
-        queryset = RescueTeam.objects.prefetch_related("resources").all()
+        queryset = RescueTeam.objects.select_related("station").prefetch_related("resources").all()
         availability = self.request.query_params.get("availability_status")
         team_type = self.request.query_params.get("team_type")
         region_code = self.request.query_params.get("region_code")
+        station_id = self.request.query_params.get("station_id")
 
         if availability:
             queryset = queryset.filter(availability_status=availability.upper())
@@ -26,7 +27,41 @@ class RescueTeamListCreateView(generics.ListCreateAPIView):
             queryset = queryset.filter(team_type=team_type.upper())
         if region_code:
             queryset = queryset.filter(region_code=region_code)
+        if station_id:
+            queryset = queryset.filter(station_id=station_id)
         return queryset
+
+
+class RescueTeamDetailView(APIView):
+    """GET/PATCH/DELETE /api/v1/teams/<uuid:team_id>/ (Admin only)."""
+
+    permission_classes = [IsAegisAdmin]
+
+    def get(self, request, team_id):
+        team = get_object_or_404(RescueTeam.objects.select_related("station"), pk=team_id)
+        return Response(RescueTeamSerializer(team).data, status=status.HTTP_200_OK)
+
+    def patch(self, request, team_id):
+        team = get_object_or_404(RescueTeam.objects.select_related("station"), pk=team_id)
+        serializer = RescueTeamSerializer(team, data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        updated = serializer.save()
+        return Response(RescueTeamSerializer(updated).data, status=status.HTTP_200_OK)
+
+    def delete(self, request, team_id):
+        team = get_object_or_404(RescueTeam, pk=team_id)
+        if team.assignments.exists():
+            return Response(
+                {
+                    "detail": (
+                        "Cannot hard-delete a team with assignment history. "
+                        "Set its status to UNAVAILABLE or OFF_DUTY instead."
+                    )
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
+        team.delete()
+        return Response({"detail": "Rescue team removed."}, status=status.HTTP_200_OK)
 
 
 class EmergencyStationListCreateView(generics.ListCreateAPIView):
@@ -36,7 +71,7 @@ class EmergencyStationListCreateView(generics.ListCreateAPIView):
     serializer_class = EmergencyStationSerializer
 
     def get_queryset(self):
-        qs = EmergencyStation.objects.prefetch_related("teams").all()
+        qs = EmergencyStation.objects.prefetch_related("teams__resources").all()
         station_type = self.request.query_params.get("station_type")
         active_only = self.request.query_params.get("is_active")
         if station_type:
@@ -52,7 +87,9 @@ class EmergencyStationDetailView(APIView):
     permission_classes = [IsAegisAdmin]
 
     def get(self, request, station_id):
-        station = get_object_or_404(EmergencyStation, id=station_id)
+        station = get_object_or_404(
+            EmergencyStation.objects.prefetch_related("teams__resources"), id=station_id
+        )
         return Response(EmergencyStationSerializer(station).data, status=status.HTTP_200_OK)
 
     def patch(self, request, station_id):

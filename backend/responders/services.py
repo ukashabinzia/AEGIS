@@ -1,17 +1,43 @@
 """Deterministic responder availability and nearest-team lookup service."""
 
 from dataclasses import dataclass
+from django.db.models import Q
 from core.geo import haversine_distance_meters
 from responders.models import RescueTeam
 
 # Preferred team types per incident type for deterministic ranking
 INCIDENT_TO_TEAM_TYPES: dict[str, set[str]] = {
-    "FLOOD": {RescueTeam.TeamType.FLOOD_BOAT, RescueTeam.TeamType.EVACUATION},
-    "MEDICAL": {RescueTeam.TeamType.MEDICAL_EMT},
-    "FIRE": {RescueTeam.TeamType.FIRE_RESCUE, RescueTeam.TeamType.MEDICAL_EMT},
-    "EARTHQUAKE": {RescueTeam.TeamType.SEARCH_AND_RESCUE, RescueTeam.TeamType.MEDICAL_EMT},
-    "STRUCTURAL_COLLAPSE": {RescueTeam.TeamType.SEARCH_AND_RESCUE},
-    "LANDSLIDE": {RescueTeam.TeamType.SEARCH_AND_RESCUE, RescueTeam.TeamType.EVACUATION},
+    "FLOOD": {
+        RescueTeam.TeamType.FLOOD_BOAT,
+        RescueTeam.TeamType.EVACUATION,
+        RescueTeam.TeamType.DISASTER_RESPONSE,
+    },
+    "MEDICAL": {
+        RescueTeam.TeamType.MEDICAL_EMT,
+        RescueTeam.TeamType.GENERAL_RESPONSE,
+    },
+    "FIRE": {
+        RescueTeam.TeamType.FIRE_RESCUE,
+        RescueTeam.TeamType.MEDICAL_EMT,
+    },
+    "EARTHQUAKE": {
+        RescueTeam.TeamType.SEARCH_AND_RESCUE,
+        RescueTeam.TeamType.DISASTER_RESPONSE,
+        RescueTeam.TeamType.MEDICAL_EMT,
+    },
+    "STRUCTURAL_COLLAPSE": {
+        RescueTeam.TeamType.SEARCH_AND_RESCUE,
+        RescueTeam.TeamType.DISASTER_RESPONSE,
+    },
+    "LANDSLIDE": {
+        RescueTeam.TeamType.SEARCH_AND_RESCUE,
+        RescueTeam.TeamType.DISASTER_RESPONSE,
+        RescueTeam.TeamType.EVACUATION,
+    },
+    "OTHER": {
+        RescueTeam.TeamType.GENERAL_RESPONSE,
+        RescueTeam.TeamType.DISASTER_RESPONSE,
+    },
 }
 
 
@@ -30,11 +56,11 @@ def find_available_team_candidates(
     limit: int = 5,
     avg_speed_kmh: float = 35.0,
 ) -> list[TeamCandidate]:
-    """Return available rescue teams ranked deterministically by capability match and distance."""
+    """Return available rescue teams from active stations ranked by capability match and distance."""
     preferred_types = INCIDENT_TO_TEAM_TYPES.get(incident_type, set())
-    available_teams = RescueTeam.objects.filter(
+    available_teams = RescueTeam.objects.select_related("station").filter(
         availability_status=RescueTeam.AvailabilityStatus.AVAILABLE
-    )
+    ).filter(Q(station__isnull=True) | Q(station__is_active=True))
 
     candidates: list[TeamCandidate] = []
     for team in available_teams:

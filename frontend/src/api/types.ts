@@ -21,11 +21,22 @@ export type IncidentStatus =
 
 export type TeamAvailability =
   | "AVAILABLE"
+  | "DEPLOYED"
+  | "BUSY"
   | "ASSIGNED"
   | "EN_ROUTE"
   | "ON_SCENE"
   | "OFF_DUTY"
   | "UNAVAILABLE";
+
+export type TeamCategory =
+  | "MEDICAL_EMT"
+  | "FIRE_RESCUE"
+  | "SEARCH_AND_RESCUE"
+  | "DISASTER_RESPONSE"
+  | "FLOOD_BOAT"
+  | "EVACUATION"
+  | "GENERAL_RESPONSE";
 
 export type UserRole = "ADMIN" | "CITIZEN";
 
@@ -55,6 +66,10 @@ export interface EmergencyStationItem {
   operational_status: StationOperationalStatus;
   is_active: boolean;
   linked_team_count: number;
+  total_teams: number;
+  available_teams: number;
+  deployed_teams: number;
+  teams: RescueTeamItem[];
   created_at: string;
   updated_at: string;
 }
@@ -96,6 +111,8 @@ export interface TeamAssignmentItem {
   team_type: string;
   team_latitude: number;
   team_longitude: number;
+  station_id?: string | null;
+  station_name?: string;
   recommendation: string | null;
   assigned_by: string;
   is_auto_assigned: boolean;
@@ -222,6 +239,7 @@ export interface IncidentSummary {
   report_count: number;
   is_demo_data: boolean;
   active_assignment: TeamAssignmentItem | null;
+  active_assignments?: TeamAssignmentItem[];
   created_at: string;
   updated_at: string;
 }
@@ -350,11 +368,15 @@ export interface RescueTeamItem {
   team_code: string;
   name: string;
   team_type: string;
+  category_label?: string;
   availability_status: TeamAvailability;
   current_latitude: number;
   current_longitude: number;
   personnel_count: number;
   contact_info: string;
+  station?: string | null;
+  station_name?: string;
+  station_is_active?: boolean;
   region_code: string;
   is_demo_data: boolean;
   resources: ResourceItem[];

@@ -54,22 +54,34 @@ class EmergencyStation(models.Model):
 
 
 class RescueTeam(models.Model):
-    """Emergency rescue unit with live availability and coordinates."""
+    """Emergency rescue unit belonging to an EmergencyStation with independent availability."""
 
     class TeamType(models.TextChoices):
-        FLOOD_BOAT = "FLOOD_BOAT", "Flood Boat Unit"
-        MEDICAL_EMT = "MEDICAL_EMT", "Medical / EMT"
+        MEDICAL_EMT = "MEDICAL_EMT", "Ambulance / Medical"
         FIRE_RESCUE = "FIRE_RESCUE", "Fire & Rescue"
         SEARCH_AND_RESCUE = "SEARCH_AND_RESCUE", "Search & Rescue"
-        EVACUATION = "EVACUATION", "Evacuation Unit"
+        DISASTER_RESPONSE = "DISASTER_RESPONSE", "Disaster Response"
+        FLOOD_BOAT = "FLOOD_BOAT", "Flood Rescue"
+        EVACUATION = "EVACUATION", "Security / Evacuation"
+        GENERAL_RESPONSE = "GENERAL_RESPONSE", "General Emergency Response"
 
     class AvailabilityStatus(models.TextChoices):
         AVAILABLE = "AVAILABLE", "Available"
+        DEPLOYED = "DEPLOYED", "Deployed"
+        BUSY = "BUSY", "Busy"
         ASSIGNED = "ASSIGNED", "Assigned"
         EN_ROUTE = "EN_ROUTE", "En Route"
         ON_SCENE = "ON_SCENE", "On Scene"
         OFF_DUTY = "OFF_DUTY", "Off Duty"
-        UNAVAILABLE = "UNAVAILABLE", "Unavailable"
+        UNAVAILABLE = "UNAVAILABLE", "Offline / Unavailable"
+
+    DEPLOYED_STATUSES = {
+        AvailabilityStatus.DEPLOYED,
+        AvailabilityStatus.BUSY,
+        AvailabilityStatus.ASSIGNED,
+        AvailabilityStatus.EN_ROUTE,
+        AvailabilityStatus.ON_SCENE,
+    }
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     team_code = models.CharField(max_length=32, unique=True)

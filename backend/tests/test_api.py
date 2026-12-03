@@ -808,3 +808,124 @@ class AegisBackendApiTests(TestCase):
         actions = list(AdminAuditLog.objects.values_list("action", flat=True))
         self.assertIn("ADMIN_CREATED", actions)
         self.assertIn("PASSWORD_RESET", actions)
+
+    def test_multi_team_station_independent_availability_inactive_guard_and_multi_deploy(self):
+        # 1. Create one active station
+        st_res = self.client.post(
+            "/api/v1/stations/",
+            {
+                "name": "Central Emergency Station",
+                "station_type": "RESCUE",
+                "address": "Sector G-9 Islamabad",
+                "latitude": 33.6911,
+                "longitude": 73.0355,
+            },
+            format="json",
+        )
+        self.assertEqual(st_res.status_code, 201)
+        station_id = st_res.json()["id"]
+
+        # 2. Add 4 teams to the SAME station (multiple categories + multiple teams of same category)
+        t1 = self.client.post(
+            "/api/v1/teams/",
+            {"team_code": "AMB-01", "name": "Ambulance 1", "team_type": "MEDICAL_EMT", "station": station_id},
+            format="json",
+        )
+        t2 = self.client.post(
+            "/api/v1/teams/",
+            {"team_code": "AMB-02", "name": "Ambulance 2", "team_type": "MEDICAL_EMT", "station": station_id},
+            format="json",
+        )
+        t3 = self.client.post(
+            "/api/v1/teams/",
+            {"team_code": "FIRE-01", "name": "Fire Engine 1", "team_type": "FIRE_RESCUE", "station": station_id},
+            format="json",
+        )
+        t4 = self.client.post(
+            "/api/v1/teams/",
+            {"team_code": "DIS-01", "name": "Disaster Unit 1", "team_type": "DISASTER_RESPONSE", "station": station_id},
+            format="json",
+        )
+        self.assertEqual([t1.status_code, t2.status_code, t3.status_code, t4.status_code], [201, 201, 201, 201])
+        t1_id, t2_id, t3_id, t4_id = t1.json()["id"], t2.json()["id"], t3.json()["id"], t4.json()["id"]
+
+        # Station counters reflect all 4 teams available
+        st_detail = self.client.get(f"/api/v1/stations/{station_id}/").json()
+        self.assertEqual(st_detail["total_teams"], 4)
+        self.assertEqual(st_detail["available_teams"], 4)
+        self.assertEqual(st_detail["deployed_teams"], 0)
+
+        # 3. Deploy t1 and t3 (multi-team deployment) to one fire incident
+        inc = Incident.objects.create(
+            incident_type=Incident.IncidentType.FIRE,
+            description="Warehouse fire with injuries",
+            latitude=33.692,
+            longitude=73.036,
+            severity=Incident.Severity.CRITICAL,
+            priority_score=90,
+        )
+        a1 = self.client.post(
+            "/api/v1/assignments/",
+            {"incident_id": str(inc.id), "team_id": t1_id, "notes": "Medical support"},
+            format="json",
+        )
+        self.assertEqual(a1.status_code, 201)
+        self.assertEqual(a1.json()["station_name"], "Central Emergency Station")
+
+        # Deploying t1 again while unavailable must fail (400)
+        dup = self.client.post(
+            "/api/v1/assignments/",
+            {"incident_id": str(inc.id), "team_id": t1_id},
+            format="json",
+        )
+        self.assertEqual(dup.status_code, 400)
+
+        # Independent availability: t2, t3, t4 remain AVAILABLE at the same station
+        st_mid = self.client.get(f"/api/v1/stations/{station_id}/").json()
+        self.assertEqual(st_mid["available_teams"], 3)
+        self.assertEqual(st_mid["deployed_teams"], 1)
+
+        # Deploy second team (t3) to the SAME incident
+        a2 = self.client.post(
+            "/api/v1/assignments/",
+            {"incident_id": str(inc.id), "team_id": t3_id, "notes": "Primary fire suppression"},
+            format="json",
+        )
+        self.assertEqual(a2.status_code, 201)
+        inc_detail = self.client.get(f"/api/v1/incidents/{inc.id}/").json()
+        self.assertEqual(len(inc_detail["active_assignments"]), 2)
+
+        # 4. Deactivating station prevents deploying remaining available team t2
+        self.client.post(f"/api/v1/stations/{station_id}/toggle/", {}, format="json")
+        blocked = self.client.post(
+            "/api/v1/assignments/",
+            {"incident_id": str(inc.id), "team_id": t2_id},
+            format="json",
+        )
+        self.assertEqual(blocked.status_code, 400)
+        # Candidate lookup also excludes inactive station teams
+        self.assertEqual(len(find_available_team_candidates(33.692, 73.036, "MEDICAL")), 0)
+
+        # 5. Releasing t1 keeps incident IN_PROGRESS because t3 is still deployed
+        rel1 = self.client.post(f"/api/v1/assignments/{a1.json()['id']}/complete/", {}, format="json")
+        self.assertEqual(rel1.status_code, 200)
+        inc.refresh_from_db()
+        self.assertEqual(inc.status, Incident.Status.IN_PROGRESS)
+        self.assertEqual(RescueTeam.objects.get(pk=t1_id).availability_status, RescueTeam.AvailabilityStatus.AVAILABLE)
+
+        # 6. Safe delete blocked on team with assignment history (409), allowed on unused t4 (200)
+        self.assertEqual(self.client.delete(f"/api/v1/teams/{t1_id}/").status_code, 409)
+        self.assertEqual(self.client.delete(f"/api/v1/teams/{t4_id}/").status_code, 200)
+
+        # 7. Releasing last active team (t3) resolves the incident
+        rel2 = self.client.post(f"/api/v1/assignments/{a2.json()['id']}/complete/", {}, format="json")
+        self.assertEqual(rel2.status_code, 200)
+        inc.refresh_from_db()
+        self.assertEqual(inc.status, Incident.Status.RESOLVED)
+
+        # 8. Unauthenticated / non-admin cannot assign teams
+        anon = APIClient()
+        self.assertIn(
+            anon.post("/api/v1/assignments/", {"incident_id": str(inc.id), "team_id": t1_id}, format="json").status_code,
+            (401, 403),
+        )

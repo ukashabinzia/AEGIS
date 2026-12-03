@@ -60,7 +60,46 @@ export function IncidentsTab({
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
-  const availableTeams = teams.filter((t) => t.availability_status === "AVAILABLE");
+  // Only AVAILABLE teams belonging to ACTIVE stations (or standalone active teams)
+  const availableTeams = teams.filter(
+    (t) => t.availability_status === "AVAILABLE" && t.station_is_active !== false
+  );
+
+  const COMPATIBLE_CATEGORIES: Record<string, string[]> = {
+    MEDICAL: ["MEDICAL_EMT", "GENERAL_RESPONSE"],
+    FIRE: ["FIRE_RESCUE", "MEDICAL_EMT"],
+    FLOOD: ["FLOOD_BOAT", "EVACUATION", "DISASTER_RESPONSE"],
+    EARTHQUAKE: ["SEARCH_AND_RESCUE", "DISASTER_RESPONSE", "MEDICAL_EMT"],
+    STRUCTURAL_COLLAPSE: ["SEARCH_AND_RESCUE", "DISASTER_RESPONSE"],
+    LANDSLIDE: ["SEARCH_AND_RESCUE", "DISASTER_RESPONSE", "EVACUATION"],
+    OTHER: ["GENERAL_RESPONSE", "DISASTER_RESPONSE"],
+  };
+
+  const preferredCategories = selectedDetail
+    ? COMPATIBLE_CATEGORIES[selectedDetail.incident_type] || []
+    : [];
+
+  // Group available teams by parent station, prioritizing category-compatible teams first
+  const teamsByStation = availableTeams.reduce<Record<string, RescueTeamItem[]>>((acc, t) => {
+    const key = t.station_name || "Unassigned / Mobile Units";
+    if (!acc[key]) acc[key] = [];
+    acc[key].push(t);
+    return acc;
+  }, {});
+  Object.values(teamsByStation).forEach((list) =>
+    list.sort((a, b) => {
+      const aMatch = preferredCategories.includes(a.team_type) ? 0 : 1;
+      const bMatch = preferredCategories.includes(b.team_type) ? 0 : 1;
+      return aMatch - bMatch || a.team_code.localeCompare(b.team_code);
+    })
+  );
+
+  const selectedTeamObj = availableTeams.find((t) => t.id === assignTeamId) || null;
+  const selectedTeamMismatch =
+    selectedDetail &&
+    selectedTeamObj &&
+    preferredCategories.length > 0 &&
+    !preferredCategories.includes(selectedTeamObj.team_type);
 
   const filtered = incidents.filter((inc) => {
     if (statusFilter && inc.status !== statusFilter) return false;
@@ -291,53 +330,101 @@ export function IncidentsTab({
               </div>
             </div>
 
-            {/* Active Assignment / Quick Assign */}
-            {selectedDetail.active_assignment ? (
-              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-sky-500/35 bg-sky-500/10 p-3.5 text-xs">
-                <div>
-                  <span className="font-bold text-sky-200">
-                    Active Unit: {selectedDetail.active_assignment.team_name} (
-                    {selectedDetail.active_assignment.team_code})
-                  </span>
-                  <p className="mt-0.5 text-slate-300">
-                    Status: {selectedDetail.active_assignment.status} · Assigned by{" "}
-                    {selectedDetail.active_assignment.assigned_by}
-                  </p>
+            {/* Active Deployed Units (Supports Multi-Team Deployment per Incident) */}
+            {(() => {
+              const deployedList =
+                selectedDetail.active_assignments && selectedDetail.active_assignments.length > 0
+                  ? selectedDetail.active_assignments
+                  : selectedDetail.active_assignment
+                  ? [selectedDetail.active_assignment]
+                  : [];
+
+              return (
+                <div className="space-y-2.5">
+                  {deployedList.length > 0 && (
+                    <div className="space-y-2">
+                      <div className="text-[11px] font-semibold uppercase tracking-wider text-sky-300">
+                        Deployed Teams ({deployedList.length})
+                      </div>
+                      {deployedList.map((asn) => (
+                        <div
+                          key={asn.id}
+                          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-sky-500/35 bg-sky-500/10 p-3.5 text-xs"
+                        >
+                          <div>
+                            <span className="font-bold text-sky-200">
+                              {asn.team_name} ({asn.team_code}) ·{" "}
+                              {asn.team_type.replace(/_/g, " ")}
+                            </span>
+                            <p className="mt-0.5 text-slate-300">
+                              {asn.station_name ? `Station: ${asn.station_name} · ` : ""}
+                              Status: {asn.status} · Assigned by {asn.assigned_by}
+                            </p>
+                          </div>
+                          <button
+                            onClick={() => handleCompleteAssignment(asn.id)}
+                            disabled={saving}
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-2 font-bold text-white hover:bg-emerald-500 disabled:opacity-50"
+                          >
+                            <CheckCircle2 className="h-3.5 w-3.5" />
+                            {deployedList.length > 1 ? "Release Unit" : "Complete & Resolve"}
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {selectedDetail.is_active && (
+                    <div className="space-y-2 rounded-xl border border-slate-800 bg-navy-950/60 p-3 text-xs">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <select
+                          value={assignTeamId}
+                          onChange={(e) => setAssignTeamId(e.target.value)}
+                          className="min-w-[200px] flex-1 rounded-lg border border-slate-700 bg-navy-900 px-2.5 py-2 text-slate-100"
+                        >
+                          <option value="">
+                            {deployedList.length > 0
+                              ? "Deploy additional available team (grouped by station)..."
+                              : "Select available team (grouped by station)..."}
+                          </option>
+                          {Object.entries(teamsByStation).map(([stationLabel, stationTeams]) => (
+                            <optgroup key={stationLabel} label={stationLabel}>
+                              {stationTeams.map((t) => {
+                                const isMatch = preferredCategories.includes(t.team_type);
+                                return (
+                                  <option key={t.id} value={t.id}>
+                                    {isMatch ? "★ " : ""}
+                                    {t.team_code} — {t.name} (
+                                    {t.category_label || t.team_type.replace(/_/g, " ")})
+                                  </option>
+                                );
+                              })}
+                            </optgroup>
+                          ))}
+                        </select>
+                        <button
+                          type="button"
+                          onClick={handleManualAssign}
+                          disabled={!assignTeamId || saving}
+                          className="rounded-lg bg-sky-600 px-3.5 py-2 font-bold text-white hover:bg-sky-500 disabled:opacity-40"
+                        >
+                          {deployedList.length > 0 ? "Deploy Additional Team" : "Deploy Team"}
+                        </button>
+                      </div>
+                      {selectedTeamMismatch && (
+                        <p className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200">
+                          Compatibility notice: <strong>{selectedTeamObj?.name}</strong> (
+                          {selectedTeamObj?.category_label || selectedTeamObj?.team_type}) is not a
+                          primary category match for{" "}
+                          <strong>{selectedDetail.incident_type.replace(/_/g, " ")}</strong>. You
+                          may still deploy if operationally needed.
+                        </p>
+                      )}
+                    </div>
+                  )}
                 </div>
-                <button
-                  onClick={() =>
-                    handleCompleteAssignment(selectedDetail.active_assignment!.id)
-                  }
-                  disabled={saving}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-2 font-bold text-white hover:bg-emerald-500 disabled:opacity-50"
-                >
-                  <CheckCircle2 className="h-3.5 w-3.5" /> Complete &amp; Resolve
-                </button>
-              </div>
-            ) : selectedDetail.is_active ? (
-              <div className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-800 bg-navy-950/60 p-3 text-xs">
-                <select
-                  value={assignTeamId}
-                  onChange={(e) => setAssignTeamId(e.target.value)}
-                  className="min-w-[180px] flex-1 rounded-lg border border-slate-700 bg-navy-900 px-2.5 py-2 text-slate-100"
-                >
-                  <option value="">Assign available unit...</option>
-                  {availableTeams.map((t) => (
-                    <option key={t.id} value={t.id}>
-                      {t.team_code} — {t.name}
-                    </option>
-                  ))}
-                </select>
-                <button
-                  type="button"
-                  onClick={handleManualAssign}
-                  disabled={!assignTeamId || saving}
-                  className="rounded-lg bg-sky-600 px-3.5 py-2 font-bold text-white hover:bg-sky-500 disabled:opacity-40"
-                >
-                  Assign Unit
-                </button>
-              </div>
-            ) : null}
+              );
+            })()}
 
             {/* Latest Automated 5-Agent Assessment */}
             {latestAnalysis && (

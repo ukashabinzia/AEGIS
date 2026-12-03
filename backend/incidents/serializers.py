@@ -96,6 +96,8 @@ class TeamAssignmentSerializer(serializers.ModelSerializer):
     team_type = serializers.CharField(source="team.team_type", read_only=True)
     team_latitude = serializers.FloatField(source="team.current_latitude", read_only=True)
     team_longitude = serializers.FloatField(source="team.current_longitude", read_only=True)
+    station_id = serializers.UUIDField(source="team.station_id", read_only=True, default=None)
+    station_name = serializers.CharField(source="team.station.name", read_only=True, default="")
     incident_type = serializers.CharField(source="incident.incident_type", read_only=True)
 
     class Meta:
@@ -110,6 +112,8 @@ class TeamAssignmentSerializer(serializers.ModelSerializer):
             "team_type",
             "team_latitude",
             "team_longitude",
+            "station_id",
+            "station_name",
             "recommendation",
             "assigned_by",
             "is_auto_assigned",
@@ -125,6 +129,7 @@ class TeamAssignmentSerializer(serializers.ModelSerializer):
 class IncidentListSerializer(serializers.ModelSerializer):
     is_active = serializers.BooleanField(read_only=True)
     active_assignment = serializers.SerializerMethodField()
+    active_assignments = serializers.SerializerMethodField()
     citizen_name = serializers.SerializerMethodField()
     citizen_username = serializers.CharField(
         source="created_by.username", read_only=True, default=""
@@ -151,6 +156,7 @@ class IncidentListSerializer(serializers.ModelSerializer):
             "report_count",
             "is_demo_data",
             "active_assignment",
+            "active_assignments",
             "created_at",
             "updated_at",
         ]
@@ -163,13 +169,19 @@ class IncidentListSerializer(serializers.ModelSerializer):
 
     def get_active_assignment(self, obj):
         assignment = (
-            obj.assignments.select_related("team", "incident")
+            obj.assignments.select_related("team", "team__station", "incident")
             .filter(status__in=TeamAssignment.ACTIVE_STATUSES)
             .first()
         )
         if not assignment:
             return None
         return TeamAssignmentSerializer(assignment).data
+
+    def get_active_assignments(self, obj):
+        qs = obj.assignments.select_related("team", "team__station", "incident").filter(
+            status__in=TeamAssignment.ACTIVE_STATUSES
+        )
+        return TeamAssignmentSerializer(qs, many=True).data
 
 
 class IncidentDetailSerializer(IncidentListSerializer):
