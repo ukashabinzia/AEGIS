@@ -97,8 +97,13 @@ class TeamAssignmentSerializer(serializers.ModelSerializer):
     team_latitude = serializers.FloatField(source="team.current_latitude", read_only=True)
     team_longitude = serializers.FloatField(source="team.current_longitude", read_only=True)
     station_id = serializers.UUIDField(source="team.station_id", read_only=True, default=None)
-    station_name = serializers.CharField(source="team.station.name", read_only=True, default="")
+    station_name = serializers.SerializerMethodField()
     incident_type = serializers.CharField(source="incident.incident_type", read_only=True)
+
+    def get_station_name(self, obj) -> str:
+        if obj.team and obj.team.station:
+            return obj.team.station.name
+        return ""
 
     class Meta:
         model = TeamAssignment

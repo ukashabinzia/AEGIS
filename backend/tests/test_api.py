@@ -929,3 +929,31 @@ class AegisBackendApiTests(TestCase):
             anon.post("/api/v1/assignments/", {"incident_id": str(inc.id), "team_id": t1_id}, format="json").status_code,
             (401, 403),
         )
+
+        # 9. Regression: standalone team (station=None) serializes cleanly and select_for_update uses of=("self",)
+        qs = RescueTeam.objects.select_for_update(of=("self",)).select_related("station")
+        self.assertEqual(qs.query.select_for_update_of, ("self",))
+        standalone = RescueTeam.objects.create(
+            team_code="MOBILE-01",
+            name="Mobile Unit 1",
+            team_type=RescueTeam.TeamType.GENERAL_RESPONSE,
+            current_latitude=33.69,
+            current_longitude=73.03,
+            station=None,
+        )
+        inc2 = Incident.objects.create(
+            incident_type=Incident.IncidentType.OTHER,
+            description="Standalone unit dispatch check",
+            latitude=33.69,
+            longitude=73.03,
+            severity=Incident.Severity.HIGH,
+            priority_score=70,
+        )
+        res_standalone = self.client.post(
+            "/api/v1/assignments/",
+            {"incident_id": str(inc2.id), "team_id": str(standalone.id)},
+            format="json",
+        )
+        self.assertEqual(res_standalone.status_code, 201)
+        self.assertEqual(res_standalone.json()["station_name"], "")
+        self.assertIsNone(res_standalone.json()["station_id"])

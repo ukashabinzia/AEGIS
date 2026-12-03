@@ -307,8 +307,10 @@ class TeamAssignmentListCreateView(APIView):
         data = serializer.validated_data
 
         incident = get_object_or_404(Incident, pk=data["incident_id"])
+        # Lock ONLY the RescueTeam row (`of=("self",)`): PostgreSQL forbids `FOR UPDATE`
+        # on the nullable side of a LEFT OUTER JOIN (`select_related("station")`).
         team = get_object_or_404(
-            RescueTeam.objects.select_for_update().select_related("station"),
+            RescueTeam.objects.select_for_update(of=("self",)).select_related("station"),
             pk=data["team_id"],
         )
         if team.station is not None and not team.station.is_active:
