@@ -8,6 +8,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -25,6 +26,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -67,7 +69,9 @@ import com.aegis.emergency.data.sync.AegisPreferences
 import com.aegis.emergency.data.sync.BackendReachability
 import com.aegis.emergency.data.sync.BackendSyncClient
 import com.aegis.emergency.data.sync.SyncWorker
+import com.aegis.emergency.data.sync.toAlertEnvelope
 import com.aegis.emergency.data.sync.toOutboxEntity
+import java.security.MessageDigest
 import com.aegis.emergency.p2p.AegisMeshForegroundService
 import com.aegis.emergency.p2p.NearbyRelayManager
 import com.aegis.emergency.protocol.AegisEnvelope
@@ -201,6 +205,8 @@ fun AegisAppScreen(
     var manualLonText by remember { mutableStateOf("") }
     var feedback by remember { mutableStateOf<String?>(null) }
     var reportsSubTab by remember { mutableIntStateOf(0) } // 0 = Server Reports, 1 = Local Queue
+    var selectedAlertForDetails by remember { mutableStateOf<AlertEntity?>(null) }
+    val pinnedPublicKeySpki = remember { AegisPreferences.getAlertPublicKeySpki(context) }
 
     fun captureLiveGps() {
         val hasFine = ContextCompat.checkSelfPermission(
@@ -555,12 +561,31 @@ fun AegisAppScreen(
                     } else {
                         LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             items(alerts, key = { it.alertId }) { alert ->
+                                val verifiedNow = remember(alert.alertId, alert.signatureEcdsa, pinnedPublicKeySpki) {
+                                    alert.cryptographicallyVerified &&
+                                        alert.toAlertEnvelope().verifyCryptographicSignature(pinnedPublicKeySpki)
+                                }
                                 AlertDiagnosticCard(
                                     alert = alert,
+                                    verifiedNow = verifiedNow,
                                     highlighted = highlightedAlertId == alert.alertId,
+                                    onClick = { selectedAlertForDetails = alert },
                                 )
                             }
                         }
+                    }
+
+                    selectedAlertForDetails?.let { detailAlert ->
+                        val detailVerified = remember(detailAlert.alertId, detailAlert.signatureEcdsa, pinnedPublicKeySpki) {
+                            detailAlert.cryptographicallyVerified &&
+                                detailAlert.toAlertEnvelope().verifyCryptographicSignature(pinnedPublicKeySpki)
+                        }
+                        AlertDetailDialog(
+                            alert = detailAlert,
+                            verifiedNow = detailVerified,
+                            pinnedPublicKeySpki = pinnedPublicKeySpki,
+                            onDismiss = { selectedAlertForDetails = null },
+                        )
                     }
                 }
 
@@ -908,7 +933,12 @@ private fun CitizenReportCard(report: CitizenReportEntity, isOffline: Boolean) {
 }
 
 @Composable
-private fun AlertDiagnosticCard(alert: AlertEntity, highlighted: Boolean = false) {
+private fun AlertDiagnosticCard(
+    alert: AlertEntity,
+    verifiedNow: Boolean,
+    highlighted: Boolean = false,
+    onClick: () -> Unit = {},
+) {
     val isPeer = alert.sourceChannel == "NEARBY_PEER"
     val sevColor = if (alert.severity == "EMERGENCY") Color(0xFFF87171) else AccentAmber
     Card(
@@ -920,9 +950,10 @@ private fun AlertDiagnosticCard(alert: AlertEntity, highlighted: Boolean = false
                 if (highlighted) 2.dp else 1.dp,
                 if (highlighted) AccentSky else sevColor.copy(alpha = 0.45f),
                 RoundedCornerShape(14.dp),
-            ),
+            )
+            .clickable(onClick = onClick),
     ) {
-        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -931,6 +962,21 @@ private fun AlertDiagnosticCard(alert: AlertEntity, highlighted: Boolean = false
                 Text(alert.title, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp, modifier = Modifier.weight(1f))
                 StatusPill(text = alert.severity, color = sevColor)
             }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (verifiedNow) {
+                    StatusPill(text = "ECDSA P-256 VERIFIED", color = AccentEmerald)
+                } else {
+                    StatusPill(text = "UNVERIFIED", color = Color(0xFFF87171))
+                }
+                StatusPill(
+                    text = if (isPeer) "OFFLINE PEER" else "DIRECT SERVER",
+                    color = AccentSky,
+                )
+            }
             Text(alert.description, color = Color(0xFFE2E8F0), fontSize = 11.sp)
             Text(
                 "${formatClassificationLabel(alert.recordClassification)} · Area: ${alert.affectedArea.ifBlank { alert.regionCode }}",
@@ -938,21 +984,122 @@ private fun AlertDiagnosticCard(alert: AlertEntity, highlighted: Boolean = false
                 fontSize = 10.sp,
             )
             Text(
-                "Channel: ${if (isPeer) "OFFLINE NEARBY PEER" else "DIRECT SERVER"} · ${
-                    if (alert.cryptographicallyVerified) "ECDSA P-256 VERIFIED" else "UNVERIFIED"
-                }",
-                color = if (alert.cryptographicallyVerified) AccentEmerald else AccentAmber,
-                fontSize = 10.sp,
-                fontWeight = FontWeight.SemiBold,
-            )
-            Text(
                 "Hops: ${alert.hopCount}/${alert.ttlHops} · Peer ACKs: ${alert.peerAckCount} · Source: ${alert.sourceName}",
                 color = AccentMuted,
                 fontSize = 10.sp,
             )
-            Text("Expires: ${alert.effectiveUntilUtc}", color = AccentMuted, fontSize = 10.sp)
+            Text("Expires: ${alert.effectiveUntilUtc} · Tap for verification details", color = AccentMuted, fontSize = 10.sp)
         }
     }
+}
+
+private fun spkiKeyFingerprintShort(spkiB64: String): String {
+    if (spkiB64.isBlank()) return "NONE"
+    return try {
+        val digest = MessageDigest.getInstance("SHA-256").digest(spkiB64.toByteArray())
+        digest.take(8).joinToString(":") { "%02X".format(it) }
+    } catch (_: Exception) {
+        spkiB64.take(16)
+    }
+}
+
+@Composable
+private fun AlertDetailDialog(
+    alert: AlertEntity,
+    verifiedNow: Boolean,
+    pinnedPublicKeySpki: String,
+    onDismiss: () -> Unit,
+) {
+    val isPeer = alert.sourceChannel == "NEARBY_PEER"
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = Color(0xFF0F172A),
+        title = {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(alert.title, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    StatusPill(
+                        text = alert.severity,
+                        color = if (alert.severity == "EMERGENCY") Color(0xFFF87171) else AccentAmber,
+                    )
+                    if (verifiedNow) {
+                        StatusPill(text = "ECDSA P-256 VERIFIED", color = AccentEmerald)
+                    } else {
+                        StatusPill(text = "UNVERIFIED SIGNATURE", color = Color(0xFFF87171))
+                    }
+                }
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(alert.description, color = Color(0xFFE2E8F0), fontSize = 12.sp)
+                Text(
+                    "Classification: ${formatClassificationLabel(alert.recordClassification)}",
+                    color = AccentSky,
+                    fontSize = 11.sp,
+                )
+                Text(
+                    "Affected Area: ${alert.affectedArea.ifBlank { alert.regionCode }} (${alert.regionCode})",
+                    color = Color(0xFFCBD5E1),
+                    fontSize = 11.sp,
+                )
+                Text("Source: ${alert.sourceName}", color = Color(0xFFCBD5E1), fontSize = 11.sp)
+                Text(
+                    "Delivery Channel: ${if (isPeer) "Offline Nearby Connections Peer" else "Direct HTTPS Server"} · Hops: ${alert.hopCount}/${alert.ttlHops} · Peer ACKs: ${alert.peerAckCount}",
+                    color = AccentMuted,
+                    fontSize = 11.sp,
+                )
+                Text("Effective Until: ${alert.effectiveUntilUtc}", color = AccentMuted, fontSize = 11.sp)
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(
+                            if (verifiedNow) AccentEmerald.copy(alpha = 0.12f) else Color(0x22F87171)
+                        )
+                        .border(
+                            1.dp,
+                            if (verifiedNow) AccentEmerald.copy(alpha = 0.45f) else Color(0x66F87171),
+                            RoundedCornerShape(10.dp),
+                        )
+                        .padding(10.dp),
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            if (verifiedNow) "Cryptographic Authenticity: ECDSA P-256 VERIFIED" else "Cryptographic Authenticity: FAILED / UNVERIFIED",
+                            color = if (verifiedNow) AccentEmerald else Color(0xFFF87171),
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 11.sp,
+                        )
+                        Text(
+                            "Algorithm: SHA256withECDSA (NIST P-256)",
+                            color = Color(0xFFCBD5E1),
+                            fontSize = 10.sp,
+                        )
+                        Text(
+                            "Pinned Key SHA-256: ${spkiKeyFingerprintShort(pinnedPublicKeySpki)}",
+                            color = Color(0xFFCBD5E1),
+                            fontSize = 10.sp,
+                        )
+                        Text(
+                            "Signature: ${if (alert.signatureEcdsa.isBlank()) "MISSING" else "${alert.signatureEcdsa.take(28)}..."}",
+                            color = AccentMuted,
+                            fontSize = 10.sp,
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Close", color = AccentSky, fontWeight = FontWeight.Bold)
+            }
+        },
+    )
 }
 
 @Composable
