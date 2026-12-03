@@ -35,7 +35,49 @@ export interface AuthUserProfile {
   full_name: string;
   email: string;
   role: UserRole;
+  is_superuser?: boolean;
   is_authenticated: boolean;
+}
+
+export type StationType = "RESCUE" | "FIRE" | "MEDICAL" | "POLICE" | "OTHER";
+export type StationOperationalStatus = "ACTIVE" | "INACTIVE" | "MAINTENANCE";
+
+export interface EmergencyStationItem {
+  id: string;
+  name: string;
+  station_type: StationType;
+  address: string;
+  latitude: number;
+  longitude: number;
+  contact_number: string;
+  available_resources: string;
+  capacity: number;
+  operational_status: StationOperationalStatus;
+  is_active: boolean;
+  linked_team_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AdminAccountItem {
+  id: number;
+  username: string;
+  full_name: string;
+  email: string;
+  is_active: boolean;
+  is_staff: boolean;
+  is_superuser: boolean;
+  date_joined: string;
+  last_login: string | null;
+}
+
+export interface AdminAuditLogItem {
+  id: string;
+  actor_username: string;
+  target_username: string;
+  action: "ADMIN_CREATED" | "ADMIN_ACTIVATED" | "ADMIN_DEACTIVATED" | "PASSWORD_RESET";
+  detail: string;
+  created_at: string;
 }
 
 export interface AuthStateResponse {

@@ -2,6 +2,7 @@ package com.aegis.emergency
 
 import com.aegis.emergency.data.local.DeliveryStatus
 import com.aegis.emergency.data.sync.BackendSyncClient
+import com.aegis.emergency.notifications.AlertNotificationHelper
 import com.aegis.emergency.p2p.NearbyRelayManager
 import com.aegis.emergency.protocol.AegisAlertEnvelope
 import com.aegis.emergency.protocol.AegisEnvelope
@@ -97,5 +98,16 @@ class RetryPolicyTest {
         val expiredAlert = validAlert.copy(effectiveUntilUtc = pastExpiry)
         assertTrue(expiredAlert.isExpired())
         assertFalse(expiredAlert.canForwardTo("android-phoneA"))
+    }
+
+    @Test
+    fun alertNotification_deduplicatesAndSkipsExpiredOrAlreadyStoredAlerts() {
+        AlertNotificationHelper.clearSessionCacheForTests()
+        assertTrue(AlertNotificationHelper.shouldNotify("alert-notif-1", alreadyStoredInRoom = false, isExpired = false))
+        // Duplicate alertId must not trigger a second notification
+        assertFalse(AlertNotificationHelper.shouldNotify("alert-notif-1", alreadyStoredInRoom = false, isExpired = false))
+        // Already stored in Room or expired must not notify
+        assertFalse(AlertNotificationHelper.shouldNotify("alert-notif-2", alreadyStoredInRoom = true, isExpired = false))
+        assertFalse(AlertNotificationHelper.shouldNotify("alert-notif-3", alreadyStoredInRoom = false, isExpired = true))
     }
 }

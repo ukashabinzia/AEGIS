@@ -98,7 +98,11 @@ private fun statusColor(status: String): Color = when (status) {
 
 @SuppressLint("MissingPermission")
 @Composable
-fun AegisAppScreen(nearbyManager: NearbyRelayManager) {
+fun AegisAppScreen(
+    nearbyManager: NearbyRelayManager,
+    openAlertsSignal: Int = 0,
+    highlightedAlertId: String? = null,
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val dao = remember { AegisDatabase.getInstance(context).aegisDao() }
@@ -154,7 +158,10 @@ fun AegisAppScreen(nearbyManager: NearbyRelayManager) {
     val internetOnline by nearbyManager.internetOnline.collectAsState()
     val backendReachability by BackendSyncClient.reachability.collectAsState()
 
-    var selectedTab by remember { mutableIntStateOf(0) }
+    var selectedTab by remember { mutableIntStateOf(if (openAlertsSignal > 0) 1 else 0) }
+    LaunchedEffect(openAlertsSignal) {
+        if (openAlertsSignal > 0) selectedTab = 1
+    }
     var incidentType by remember { mutableStateOf("FLOOD") }
     var description by remember { mutableStateOf("") }
     var latitude by remember { mutableDoubleStateOf(33.6844) }

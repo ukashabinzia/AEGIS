@@ -1,13 +1,20 @@
 import { useEffect, useRef, useState } from "react";
 import L from "leaflet";
 import { Play, Square } from "lucide-react";
-import type { IncidentSummary, RescueTeamItem, Severity } from "../api/types";
+import type {
+  EmergencyStationItem,
+  IncidentSummary,
+  RescueTeamItem,
+  Severity,
+} from "../api/types";
 
 interface IncidentMapProps {
   incidents: IncidentSummary[];
   teams?: RescueTeamItem[];
+  stations?: EmergencyStationItem[];
   selectedIncidentId?: string | null;
   onSelectIncident?: (incident: IncidentSummary) => void;
+  onPickCoordinates?: (lat: number, lon: number) => void;
   heightClass?: string;
 }
 
@@ -36,8 +43,10 @@ function hasValidCoords(lat: unknown, lon: unknown): boolean {
 export function IncidentMap({
   incidents,
   teams = [],
+  stations = [],
   selectedIncidentId,
   onSelectIncident,
+  onPickCoordinates,
   heightClass = "h-[460px]",
 }: IncidentMapProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -82,6 +91,12 @@ export function IncidentMap({
 
     layerGroupRef.current = L.layerGroup().addTo(map);
     mapRef.current = map;
+
+    if (onPickCoordinates) {
+      map.on("click", (e: L.LeafletMouseEvent) => {
+        onPickCoordinates(e.latlng.lat, e.latlng.lng);
+      });
+    }
 
     return () => {
       map.remove();
@@ -194,13 +209,33 @@ export function IncidentMap({
       teamMarker.addTo(group);
     }
 
+    for (const station of stations) {
+      if (!hasValidCoords(station.latitude, station.longitude)) continue;
+      const stationMarker = L.circleMarker([station.latitude, station.longitude], {
+        radius: 9,
+        color: station.is_active ? "#34d399" : "#64748b",
+        weight: 2.5,
+        dashArray: station.is_active ? undefined : "4 4",
+        fillColor: station.is_active ? "#059669" : "#334155",
+        fillOpacity: station.is_active ? 0.9 : 0.45,
+      });
+      stationMarker.bindTooltip(
+        `${station.name} (${station.station_type}) · ${
+          station.is_active ? station.operational_status : "INACTIVE — Not Assignable"
+        }`,
+        { direction: "top" }
+      );
+      stationMarker.addTo(group);
+      bounds.push([station.latitude, station.longitude]);
+    }
+
     if (selectedIncidentId) {
       const sel = visibleIncidents.find((i) => i.id === selectedIncidentId);
       if (sel) map.panTo([sel.latitude, sel.longitude], { animate: true });
     } else if (bounds.length > 0 && !simMovement) {
       map.fitBounds(L.latLngBounds(bounds).pad(0.22), { maxZoom: 14 });
     }
-  }, [visibleIncidents, teams, selectedIncidentId, onSelectIncident, simMovement, simProgress]);
+  }, [visibleIncidents, teams, stations, selectedIncidentId, onSelectIncident, simMovement, simProgress]);
 
   return (
     <div className="glass-panel relative overflow-hidden rounded-2xl">

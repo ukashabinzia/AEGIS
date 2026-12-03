@@ -16,6 +16,7 @@ import com.aegis.emergency.data.sync.SyncWorker
 import com.aegis.emergency.data.sync.toAlertEnvelope
 import com.aegis.emergency.data.sync.toEnvelope
 import com.aegis.emergency.data.sync.toOutboxEntity
+import com.aegis.emergency.notifications.AlertNotificationHelper
 import com.aegis.emergency.protocol.AegisAlertEnvelope
 import com.aegis.emergency.protocol.AegisEnvelope
 import com.google.android.gms.nearby.Nearby
@@ -527,6 +528,17 @@ class NearbyRelayManager private constructor(private val context: Context) {
                     deliveryStatus = AlertDeliveryStatus.ALERT_PEER_RECEIVED,
                     sourceChannel = "NEARBY_PEER",
                 )
+            )
+            // Generate visible local Android system notification for newly received offline alert
+            AlertNotificationHelper.notifyNewAlert(
+                context = context,
+                alertId = relayedAlert.alertId,
+                title = relayedAlert.title,
+                severity = relayedAlert.severity,
+                description = relayedAlert.description,
+                viaNearbyPeer = true,
+                alreadyStoredInRoom = false,
+                isExpired = relayedAlert.isExpired(),
             )
             // Send genuine ALERT_ACK back to sending peer
             val ack = AegisAlertEnvelope.buildAlertAckJson(relayedAlert.alertId, localDeviceId)

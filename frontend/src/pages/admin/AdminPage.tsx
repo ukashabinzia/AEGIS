@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import {
+  Building2,
   CloudRain,
   Cpu,
   LayoutDashboard,
@@ -9,6 +10,7 @@ import {
   Map as MapIcon,
   Network,
   RefreshCw,
+  Shield,
   ShieldAlert,
   UserCheck,
   Users,
@@ -18,6 +20,7 @@ import type {
   AIOperationalOverviewResponse,
   AIStatusResponse,
   AuthUserProfile,
+  EmergencyStationItem,
   HealthResponse,
   IncidentDetail,
   IncidentSummary,
@@ -28,10 +31,12 @@ import type {
   WeatherObservationItem,
 } from "../../api/types";
 import { IncidentMap } from "../../components/IncidentMap";
+import { AdminUsersTab } from "./AdminUsersTab";
 import { IncidentsTab } from "./IncidentsTab";
 import { IntelligenceTab } from "./IntelligenceTab";
 import { MonitoringTab } from "./MonitoringTab";
 import { OverviewTab } from "./OverviewTab";
+import { StationsTab } from "./StationsTab";
 import { TeamsRecsTab } from "./TeamsRecsTab";
 
 type AdminTab =
@@ -40,14 +45,17 @@ type AdminTab =
   | "incidents"
   | "intelligence"
   | "teams"
-  | "monitoring";
+  | "stations"
+  | "monitoring"
+  | "admins";
 
-const NAV_ITEMS: Array<{ id: AdminTab; label: string; icon: typeof LayoutDashboard }> = [
+const BASE_NAV_ITEMS: Array<{ id: AdminTab; label: string; icon: typeof LayoutDashboard }> = [
   { id: "overview", label: "Overview", icon: LayoutDashboard },
   { id: "map", label: "Operational Map", icon: MapIcon },
   { id: "incidents", label: "Incidents", icon: ListChecks },
   { id: "intelligence", label: "Intelligence", icon: Cpu },
   { id: "teams", label: "Units & Approvals", icon: Users },
+  { id: "stations", label: "Stations", icon: Building2 },
   { id: "monitoring", label: "Weather & Alerts", icon: CloudRain },
 ];
 
@@ -62,6 +70,7 @@ export function AdminPage() {
   const [aiOverview, setAiOverview] = useState<AIOperationalOverviewResponse | null>(null);
   const [incidents, setIncidents] = useState<IncidentSummary[]>([]);
   const [teams, setTeams] = useState<RescueTeamItem[]>([]);
+  const [stations, setStations] = useState<EmergencyStationItem[]>([]);
   const [recommendations, setRecommendations] = useState<RescueRecommendationItem[]>([]);
   const [assignments, setAssignments] = useState<TeamAssignmentItem[]>([]);
   const [weather, setWeather] = useState<WeatherObservationItem[]>([]);
@@ -87,13 +96,14 @@ export function AdminPage() {
     setLoading(true);
     setError(null);
     try {
-      const [h, ai, overview, incRes, teamRes, recRes, asnRes, wxRes, alRes] =
+      const [h, ai, overview, incRes, teamRes, stationRes, recRes, asnRes, wxRes, alRes] =
         await Promise.all([
           aegisApi.getHealth(),
           aegisApi.getAIStatus(),
           aegisApi.getAIOverview(),
           aegisApi.listIncidents(),
           aegisApi.listTeams(),
+          aegisApi.listStations(),
           aegisApi.listRecommendations("ALL"),
           aegisApi.listAssignments(),
           aegisApi.getWeather(),
@@ -104,6 +114,7 @@ export function AdminPage() {
       setAiOverview(overview);
       setIncidents(incRes.results);
       setTeams(teamRes.results);
+      setStations(stationRes.results);
       setRecommendations(recRes.results);
       setAssignments(asnRes.results);
       setWeather(wxRes.results);
@@ -159,6 +170,10 @@ export function AdminPage() {
     (r) => r.approval_status === "PENDING_REVIEW"
   ).length;
 
+  const navItems = authUser?.is_superuser
+    ? [...BASE_NAV_ITEMS, { id: "admins" as AdminTab, label: "Admin Users", icon: Shield }]
+    : BASE_NAV_ITEMS;
+
   if (!authChecked) {
     return (
       <div className="flex min-h-screen items-center justify-center text-sm text-slate-400">
@@ -186,7 +201,7 @@ export function AdminPage() {
         </div>
 
         <nav className="flex-1 space-y-1 p-3">
-          {NAV_ITEMS.map((item) => {
+          {navItems.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;
             return (
@@ -235,7 +250,7 @@ export function AdminPage() {
         <header className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/70 bg-navy-950/65 px-5 py-3 backdrop-blur-xl">
           <div className="flex items-center gap-3">
             <h1 className="text-base font-bold text-white">
-              {NAV_ITEMS.find((n) => n.id === activeTab)?.label}
+              {navItems.find((n) => n.id === activeTab)?.label}
             </h1>
             <span
               className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${
@@ -269,7 +284,7 @@ export function AdminPage() {
               onChange={(e) => setActiveTab(e.target.value as AdminTab)}
               className="rounded-lg border border-slate-700 bg-navy-950 px-2.5 py-1.5 text-xs text-slate-100 lg:hidden"
             >
-              {NAV_ITEMS.map((n) => (
+              {navItems.map((n) => (
                 <option key={n.id} value={n.id}>
                   {n.label}
                 </option>
@@ -307,6 +322,7 @@ export function AdminPage() {
             <IncidentMap
               incidents={incidents}
               teams={teams}
+              stations={stations}
               selectedIncidentId={selectedDetail?.id}
               onSelectIncident={handleSelectIncident}
               heightClass="h-[560px]"
@@ -335,9 +351,20 @@ export function AdminPage() {
             />
           )}
 
+          {activeTab === "stations" && (
+            <StationsTab
+              stations={stations}
+              incidents={incidents}
+              teams={teams}
+              onRefresh={refreshAll}
+            />
+          )}
+
           {activeTab === "monitoring" && (
             <MonitoringTab weather={weather} alerts={alerts} onRefresh={refreshAll} />
           )}
+
+          {activeTab === "admins" && authUser?.is_superuser && <AdminUsersTab />}
         </main>
       </div>
     </div>

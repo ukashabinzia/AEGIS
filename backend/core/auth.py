@@ -33,8 +33,23 @@ def serialize_user_profile(user) -> dict:
         "full_name": user.get_full_name() or user.username,
         "email": user.email,
         "role": get_user_role(user),
+        "is_superuser": bool(user.is_superuser),
         "is_authenticated": True,
     }
+
+
+class IsAegisSuperuser(permissions.BasePermission):
+    """Restricts admin account provisioning and privilege management strictly to superusers."""
+
+    message = "Superuser authorization is required for administrator account management."
+
+    def has_permission(self, request, view) -> bool:
+        return bool(
+            request.user
+            and request.user.is_authenticated
+            and request.user.is_active
+            and request.user.is_superuser
+        )
 
 
 class IsAegisAdmin(permissions.BasePermission):

@@ -653,3 +653,158 @@ class AegisBackendApiTests(TestCase):
                 HTTP_ACCESS_CONTROL_REQUEST_HEADERS="content-type,x-csrftoken",
             )
             self.assertNotIn("Access-Control-Allow-Origin", bad_opt)
+
+    def test_emergency_station_crud_validation_safe_delete_and_rbac(self):
+        # Unauthenticated / Citizen blocked
+        anon = APIClient()
+        self.assertIn(anon.get("/api/v1/stations/").status_code, (401, 403))
+
+        # Invalid coordinates rejected
+        bad_res = self.client.post(
+            "/api/v1/stations/",
+            {
+                "name": "Invalid Station",
+                "station_type": "FIRE",
+                "address": "Sector G-9",
+                "latitude": 120.0,
+                "longitude": 73.0,
+            },
+            format="json",
+        )
+        self.assertEqual(bad_res.status_code, 400)
+
+        # Admin creates valid station
+        create_res = self.client.post(
+            "/api/v1/stations/",
+            {
+                "name": "Central Rescue Station",
+                "station_type": "RESCUE",
+                "address": "Main Boulevard, Sector G-9",
+                "latitude": 33.6911,
+                "longitude": 73.0355,
+                "contact_number": "1122",
+                "available_resources": "2 rescue boats, 1 ambulance",
+                "capacity": 12,
+            },
+            format="json",
+        )
+        self.assertEqual(create_res.status_code, 201)
+        station_id = create_res.json()["id"]
+        self.assertTrue(create_res.json()["is_active"])
+
+        # Edit and toggle active/inactive
+        patch_res = self.client.patch(
+            f"/api/v1/stations/{station_id}/",
+            {"capacity": 16, "station_type": "MEDICAL"},
+            format="json",
+        )
+        self.assertEqual(patch_res.status_code, 200)
+        self.assertEqual(patch_res.json()["capacity"], 16)
+
+        toggle_res = self.client.post(f"/api/v1/stations/{station_id}/toggle/", {}, format="json")
+        self.assertEqual(toggle_res.status_code, 200)
+        self.assertFalse(toggle_res.json()["is_active"])
+        self.assertEqual(toggle_res.json()["operational_status"], "INACTIVE")
+
+        # Safe delete blocked when a rescue team references the station
+        from responders.models import EmergencyStation
+        st_obj = EmergencyStation.objects.get(pk=station_id)
+        team = RescueTeam.objects.create(
+            team_code="LINKED-01",
+            name="Linked Team",
+            team_type=RescueTeam.TeamType.MEDICAL_EMT,
+            current_latitude=33.6911,
+            current_longitude=73.0355,
+            station=st_obj,
+        )
+        del_blocked = self.client.delete(f"/api/v1/stations/{station_id}/")
+        self.assertEqual(del_blocked.status_code, 409)
+
+        # Unlink team -> safe delete succeeds
+        team.station = None
+        team.save()
+        del_ok = self.client.delete(f"/api/v1/stations/{station_id}/")
+        self.assertEqual(del_ok.status_code, 200)
+
+    def test_superuser_admin_user_management_privilege_guards_password_hashing_and_audit(self):
+        from django.contrib.auth.models import User
+        from core.models import AdminAuditLog
+
+        # Regular staff admin (non-superuser) must be forbidden (403)
+        self.assertFalse(self.admin_user.is_superuser)
+        self.assertEqual(self.client.get("/api/v1/admin/users/").status_code, 403)
+        self.assertEqual(
+            self.client.post(
+                "/api/v1/admin/users/",
+                {
+                    "username": "unauthorized_admin",
+                    "email": "no@example.com",
+                    "password": "StrongPassword!2026",
+                },
+                format="json",
+            ).status_code,
+            403,
+        )
+
+        # Authenticate as superuser
+        su = User.objects.create_superuser(
+            username="root_commander",
+            email="root@aegis.local",
+            password="RootSuperPassword!2026",
+        )
+        su_client = APIClient()
+        su_client.force_authenticate(user=su)
+
+        # Create a new Admin account
+        create_res = su_client.post(
+            "/api/v1/admin/users/",
+            {
+                "username": "ops_dispatcher_2",
+                "full_name": "Sara Commander",
+                "email": "sara@aegis.local",
+                "password": "K9#vQm7!xP2@zL8w",
+            },
+            format="json",
+        )
+        self.assertEqual(create_res.status_code, 201)
+        body = create_res.json()
+        self.assertEqual(body["username"], "ops_dispatcher_2")
+        self.assertTrue(body["is_staff"])
+        self.assertFalse(body["is_superuser"])
+        # Never return password or hash in API response
+        self.assertNotIn("password", body)
+
+        created_user = User.objects.get(username="ops_dispatcher_2")
+        self.assertTrue(created_user.password.startswith("pbkdf2_sha256$"))
+        self.assertTrue(created_user.check_password("K9#vQm7!xP2@zL8w"))
+
+        # Prevent accidental deactivation of the last active superuser
+        su_deact = su_client.post(f"/api/v1/admin/users/{su.id}/toggle-active/", {}, format="json")
+        self.assertEqual(su_deact.status_code, 400)
+
+        # Reset password & verify old password fails while new password succeeds
+        reset_res = su_client.post(
+            f"/api/v1/admin/users/{created_user.id}/reset-password/",
+            {"new_password": "R4$tBn9!yW6@mH3q"},
+            format="json",
+        )
+        self.assertEqual(reset_res.status_code, 200)
+
+        login_client = APIClient()
+        old_login = login_client.post(
+            "/api/v1/auth/login/",
+            {"username": "ops_dispatcher_2", "password": "K9#vQm7!xP2@zL8w", "expected_role": "ADMIN"},
+            format="json",
+        )
+        self.assertEqual(old_login.status_code, 401)
+        new_login = login_client.post(
+            "/api/v1/auth/login/",
+            {"username": "ops_dispatcher_2", "password": "R4$tBn9!yW6@mH3q", "expected_role": "ADMIN"},
+            format="json",
+        )
+        self.assertEqual(new_login.status_code, 200)
+
+        # Verify audit trail recorded creation and password reset
+        actions = list(AdminAuditLog.objects.values_list("action", flat=True))
+        self.assertIn("ADMIN_CREATED", actions)
+        self.assertIn("PASSWORD_RESET", actions)

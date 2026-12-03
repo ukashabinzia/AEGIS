@@ -6,6 +6,53 @@ from django.db import models
 from core.geo import LATITUDE_VALIDATORS, LONGITUDE_VALIDATORS
 
 
+class EmergencyStation(models.Model):
+    """Registered real-world emergency station (Rescue, Fire, Medical, Police, Other)."""
+
+    class StationType(models.TextChoices):
+        RESCUE = "RESCUE", "Rescue"
+        FIRE = "FIRE", "Fire"
+        MEDICAL = "MEDICAL", "Medical"
+        POLICE = "POLICE", "Police"
+        OTHER = "OTHER", "Other"
+
+    class OperationalStatus(models.TextChoices):
+        ACTIVE = "ACTIVE", "Active"
+        INACTIVE = "INACTIVE", "Inactive"
+        MAINTENANCE = "MAINTENANCE", "Maintenance"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    name = models.CharField(max_length=160)
+    station_type = models.CharField(
+        max_length=24, choices=StationType.choices, default=StationType.RESCUE, db_index=True
+    )
+    address = models.TextField()
+    latitude = models.FloatField(validators=LATITUDE_VALIDATORS)
+    longitude = models.FloatField(validators=LONGITUDE_VALIDATORS)
+    contact_number = models.CharField(max_length=64, blank=True, default="")
+    available_resources = models.TextField(blank=True, default="")
+    capacity = models.PositiveIntegerField(default=10, validators=[MinValueValidator(0)])
+    operational_status = models.CharField(
+        max_length=24,
+        choices=OperationalStatus.choices,
+        default=OperationalStatus.ACTIVE,
+        db_index=True,
+    )
+    is_active = models.BooleanField(default=True, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-is_active", "name"]
+        indexes = [
+            models.Index(fields=["is_active", "station_type"]),
+            models.Index(fields=["latitude", "longitude"]),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.name} ({self.station_type} - {self.operational_status})"
+
+
 class RescueTeam(models.Model):
     """Emergency rescue unit with live availability and coordinates."""
 
@@ -40,6 +87,13 @@ class RescueTeam(models.Model):
         default=4, validators=[MinValueValidator(1)]
     )
     contact_info = models.CharField(max_length=120, blank=True, default="")
+    station = models.ForeignKey(
+        EmergencyStation,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="teams",
+    )
     region_code = models.CharField(max_length=64, default="PK-ISB", db_index=True)
     is_demo_data = models.BooleanField(default=False)
     created_at = models.DateTimeField(auto_now_add=True)

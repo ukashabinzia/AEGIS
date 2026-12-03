@@ -5,8 +5,11 @@ import type {
   AIAnalysisRecordItem,
   AIOperationalOverviewResponse,
   AIStatusResponse,
+  AdminAccountItem,
+  AdminAuditLogItem,
   AnalyzeIncidentResponse,
   AuthStateResponse,
+  EmergencyStationItem,
   HealthResponse,
   IncidentCreatePayload,
   IncidentDetail,
@@ -17,6 +20,8 @@ import type {
   PublicAlertItem,
   RescueRecommendationItem,
   RescueTeamItem,
+  StationOperationalStatus,
+  StationType,
   SyncBatchResponse,
   TeamAssignmentItem,
   UserRole,
@@ -185,6 +190,82 @@ export const aegisApi = {
     apiRequest<SyncBatchResponse>("/sync/batch/", {
       method: "POST",
       body: JSON.stringify({ messages }),
+    }),
+
+  // Emergency Station Management (Admin)
+  listStations: () =>
+    apiRequest<PaginatedResponse<EmergencyStationItem>>("/stations/"),
+  createStation: (payload: {
+    name: string;
+    station_type: StationType;
+    address: string;
+    latitude: number;
+    longitude: number;
+    contact_number?: string;
+    available_resources?: string;
+    capacity?: number;
+    operational_status?: StationOperationalStatus;
+    is_active?: boolean;
+  }) =>
+    apiRequest<EmergencyStationItem>("/stations/", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateStation: (
+    id: string,
+    payload: Partial<{
+      name: string;
+      station_type: StationType;
+      address: string;
+      latitude: number;
+      longitude: number;
+      contact_number: string;
+      available_resources: string;
+      capacity: number;
+      operational_status: StationOperationalStatus;
+      is_active: boolean;
+    }>
+  ) =>
+    apiRequest<EmergencyStationItem>(`/stations/${id}/`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  toggleStationActive: (id: string) =>
+    apiRequest<EmergencyStationItem>(`/stations/${id}/toggle/`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  deleteStation: (id: string) =>
+    apiRequest<{ detail: string }>(`/stations/${id}/`, {
+      method: "DELETE",
+    }),
+
+  // Superuser-Only Admin User Management
+  listAdminUsers: () =>
+    apiRequest<{
+      count: number;
+      results: AdminAccountItem[];
+      audit_logs: AdminAuditLogItem[];
+    }>("/admin/users/"),
+  createAdminUser: (payload: {
+    username: string;
+    email: string;
+    full_name?: string;
+    password: string;
+  }) =>
+    apiRequest<AdminAccountItem>("/admin/users/", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  toggleAdminUserActive: (userId: number) =>
+    apiRequest<AdminAccountItem>(`/admin/users/${userId}/toggle-active/`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  resetAdminUserPassword: (userId: number, newPassword: string) =>
+    apiRequest<{ detail: string }>(`/admin/users/${userId}/reset-password/`, {
+      method: "POST",
+      body: JSON.stringify({ new_password: newPassword }),
     }),
 
   // Public Network Lab & Live Device Telemetry

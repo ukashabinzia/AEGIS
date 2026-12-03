@@ -1,4 +1,9 @@
 from django.urls import path
+from core.admin_users_views import (
+    AdminUserListCreateView,
+    AdminUserResetPasswordView,
+    AdminUserToggleActiveView,
+)
 from core.auth import (
     AuthLoginView,
     AuthLogoutView,
@@ -38,6 +43,18 @@ urlpatterns = [
     path("monitoring/alerts/", PublicAlertsView.as_view(), name="monitoring-alerts"),
     path("monitoring/alerts/verify/", AlertVerifyView.as_view(), name="monitoring-alerts-verify"),
     path("monitoring/alerts/<uuid:alert_id>/receipt/", AlertReceiptView.as_view(), name="monitoring-alerts-receipt"),
+    # Superuser-Only Admin User Management & Audit Trail
+    path("admin/users/", AdminUserListCreateView.as_view(), name="admin-users-list-create"),
+    path(
+        "admin/users/<int:user_id>/toggle-active/",
+        AdminUserToggleActiveView.as_view(),
+        name="admin-users-toggle-active",
+    ),
+    path(
+        "admin/users/<int:user_id>/reset-password/",
+        AdminUserResetPasswordView.as_view(),
+        name="admin-users-reset-password",
+    ),
     # Network Lab & Live Device Telemetry (strictly separated scopes)
     path("network/protocol/", NetworkProtocolSpecView.as_view(), name="network-protocol"),
     path("network/telemetry/", NetworkTelemetryView.as_view(), name="network-telemetry"),

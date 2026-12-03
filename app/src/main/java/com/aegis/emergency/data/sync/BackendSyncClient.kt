@@ -11,6 +11,7 @@ import com.aegis.emergency.data.local.AlertDeliveryStatus
 import com.aegis.emergency.data.local.AlertEntity
 import com.aegis.emergency.data.local.DeliveryStatus
 import com.aegis.emergency.data.local.OutboxMessageEntity
+import com.aegis.emergency.notifications.AlertNotificationHelper
 import com.aegis.emergency.protocol.AegisAlertEnvelope
 import com.aegis.emergency.protocol.AegisEnvelope
 import kotlinx.coroutines.Dispatchers
@@ -269,6 +270,17 @@ class BackendSyncClient(private val context: Context) {
                     )
                     dao.upsertAlert(entity)
                     if (!alreadyStored) {
+                        val isExp = entity.toAlertEnvelope().isExpired()
+                        AlertNotificationHelper.notifyNewAlert(
+                            context = context,
+                            alertId = alertId,
+                            title = entity.title,
+                            severity = entity.severity,
+                            description = entity.description,
+                            viaNearbyPeer = false,
+                            alreadyStoredInRoom = false,
+                            isExpired = isExp,
+                        )
                         postAlertReceipt(
                             alertId = alertId,
                             eventType = AlertDeliveryStatus.ALERT_RECEIVED_SERVER,

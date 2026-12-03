@@ -243,3 +243,38 @@ class NetworkTelemetryEvent(models.Model):
 
     def __str__(self) -> str:
         return f"[{self.event_scope}] {self.device_id} {self.event_type}"
+
+
+class AdminAuditLog(models.Model):
+    """Immutable audit log for superuser admin account lifecycle actions (never stores passwords)."""
+
+    class Action(models.TextChoices):
+        ADMIN_CREATED = "ADMIN_CREATED", "Admin Created"
+        ADMIN_ACTIVATED = "ADMIN_ACTIVATED", "Admin Activated"
+        ADMIN_DEACTIVATED = "ADMIN_DEACTIVATED", "Admin Deactivated"
+        PASSWORD_RESET = "PASSWORD_RESET", "Password Reset"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="performed_admin_audits",
+    )
+    actor_username = models.CharField(max_length=150)
+    target_user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="received_admin_audits",
+    )
+    target_username = models.CharField(max_length=150)
+    action = models.CharField(max_length=32, choices=Action.choices, db_index=True)
+    detail = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [models.Index(fields=["action", "-created_at"])]
