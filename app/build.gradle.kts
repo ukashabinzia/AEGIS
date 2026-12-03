@@ -24,15 +24,21 @@ android {
         ?.trim()
         ?.trimEnd('/')
     val prodApiUrl = "https://aegis-emergency-response-zu5k.onrender.com/api/v1"
+    val configuredPinnedPubKey = (project.findProperty("AEGIS_ALERT_PUBLIC_KEY_SPKI") as String?)?.trim()
+    val prodPinnedPubKey =
+        "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEu0T0GVq5cg5WmbrugleTjjr4i3iv2BFhvg+cQm056qN2+9Qz077LRpj1kRVw8zmGNw7wUbHfiqX67zu+2ILMRQ=="
+    val activePinnedPubKey = configuredPinnedPubKey ?: prodPinnedPubKey
 
     buildTypes {
         debug {
             val debugUrl = configuredApiUrl ?: prodApiUrl
             buildConfigField("String", "API_BASE_URL", "\"$debugUrl\"")
+            buildConfigField("String", "PINNED_ALERT_PUBLIC_KEY_SPKI", "\"$activePinnedPubKey\"")
         }
         release {
             val releaseUrl = configuredApiUrl ?: prodApiUrl
             buildConfigField("String", "API_BASE_URL", "\"$releaseUrl\"")
+            buildConfigField("String", "PINNED_ALERT_PUBLIC_KEY_SPKI", "\"$activePinnedPubKey\"")
             optimization {
                 enable = false
             }

@@ -4,6 +4,8 @@ import java.nio.charset.StandardCharsets
 import java.security.KeyFactory
 import java.security.Signature
 import java.security.spec.X509EncodedKeySpec
+import java.time.Instant
+import java.time.OffsetDateTime
 import java.util.Base64
 
 /**
@@ -13,6 +15,25 @@ import java.util.Base64
  * Guarantees that nearby peers cannot forge or tamper with admin-issued alerts relayed offline.
  */
 object AlertSignatureVerifier {
+
+    /**
+     * Normalize ISO-8601 timestamps ('Z' or '+00:00', with or without fractional seconds)
+     * to canonical UTC epoch seconds so backend signing and Android verification match identically.
+     */
+    fun normalizeUtcEpochSeconds(isoTimestamp: String): String {
+        val raw = isoTimestamp.trim()
+        if (raw.isEmpty()) return ""
+        if (raw.all { it.isDigit() }) return raw
+        return try {
+            Instant.parse(raw).epochSecond.toString()
+        } catch (_: Exception) {
+            try {
+                OffsetDateTime.parse(raw).toInstant().epochSecond.toString()
+            } catch (_: Exception) {
+                raw
+            }
+        }
+    }
 
     fun buildCanonicalPayload(
         alertId: String,
@@ -38,7 +59,7 @@ object AlertSignatureVerifier {
             resolvedArea.trim(),
             regionCode.trim(),
             sourceName.trim(),
-            effectiveUntilUtc.trim(),
+            normalizeUtcEpochSeconds(effectiveUntilUtc),
             ttlHops.toString(),
         ).joinToString("|")
     }

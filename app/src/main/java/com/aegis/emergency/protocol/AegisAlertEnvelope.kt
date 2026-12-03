@@ -29,9 +29,14 @@ data class AegisAlertEnvelope(
 ) {
     fun isExpired(now: Instant = Instant.now()): Boolean {
         return try {
-            Instant.parse(effectiveUntilUtc).isBefore(now)
+            Instant.parse(effectiveUntilUtc.trim()).isBefore(now)
         } catch (_: Exception) {
-            false
+            try {
+                java.time.OffsetDateTime.parse(effectiveUntilUtc.trim()).toInstant().isBefore(now)
+            } catch (_: Exception) {
+                // Fail closed: unparseable expiry timestamps are treated as expired
+                true
+            }
         }
     }
 

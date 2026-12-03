@@ -8,12 +8,29 @@
 import base64
 import hashlib
 import os
+from datetime import datetime, timezone
 from functools import lru_cache
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from django.conf import settings
+
+
+def normalize_utc_epoch_seconds(iso_timestamp: str) -> str:
+    """Normalize ISO-8601 timestamps ('Z' or '+00:00', with or without micros) to UTC epoch seconds."""
+    raw = str(iso_timestamp).strip()
+    if not raw:
+        return ""
+    if raw.isdigit():
+        return raw
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return str(int(parsed.astimezone(timezone.utc).timestamp()))
+    except ValueError:
+        return raw
 
 
 def build_canonical_alert_payload(
@@ -42,7 +59,7 @@ def build_canonical_alert_payload(
             str(affected_area).strip(),
             str(region_code).strip(),
             str(source_name).strip(),
-            str(effective_until_iso).strip(),
+            normalize_utc_epoch_seconds(effective_until_iso),
             str(int(ttl_hops)),
         ]
     )

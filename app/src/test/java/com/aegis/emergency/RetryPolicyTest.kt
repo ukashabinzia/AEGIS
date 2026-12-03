@@ -125,6 +125,20 @@ class RetryPolicyTest {
         val otherKeyPair = kpg.generateKeyPair()
         val wrongPubB64 = Base64.getEncoder().encodeToString(otherKeyPair.public.encoded)
         assertFalse(AlertSignatureVerifier.verify(signedAlert.canonicalPayload(), validSigB64, wrongPubB64))
+
+        // Canonical timestamp parity: Django Python isoformat ('+00:00') and DRF JSON ('Z') MUST match identically
+        val pyIso = "2026-12-03T19:56:05.854000+00:00"
+        val drfIso = "2026-12-03T19:56:05.854000Z"
+        assertEquals(
+            AlertSignatureVerifier.normalizeUtcEpochSeconds(pyIso),
+            AlertSignatureVerifier.normalizeUtcEpochSeconds(drfIso),
+        )
+        assertEquals("1796327765", AlertSignatureVerifier.normalizeUtcEpochSeconds(drfIso))
+
+        // Unparseable expiry timestamp MUST fail closed (treated as expired)
+        val malformedExpiry = signedAlert.copy(effectiveUntilUtc = "not-a-timestamp")
+        assertTrue(malformedExpiry.isExpired())
+        assertFalse(malformedExpiry.canForwardTo("android-phoneA", pubSpkiB64))
     }
 
     @Test

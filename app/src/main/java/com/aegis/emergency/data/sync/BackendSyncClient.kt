@@ -47,15 +47,33 @@ object AegisPreferences {
     /** Permanent automatic backend URL configured via Android BuildConfig (no manual citizen setup). */
     fun getBackendUrl(): String = BuildConfig.API_BASE_URL.trimEnd('/')
 
+    /**
+     * Return the pinned backend ECDSA P-256 SPKI public key.
+     * Prefers the build-time pinned production key; falls back to Trust-On-First-Use (TOFU)
+     * stored key only if build-time key is blank. Never blindly trusts replacement keys.
+     */
     fun getAlertPublicKeySpki(context: Context): String {
+        val buildPinned = BuildConfig.PINNED_ALERT_PUBLIC_KEY_SPKI.trim()
+        if (buildPinned.isNotBlank()) return buildPinned
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return prefs.getString(KEY_ALERT_PUBKEY_SPKI, "") ?: ""
+        return prefs.getString(KEY_ALERT_PUBKEY_SPKI, "")?.trim() ?: ""
     }
 
-    fun setAlertPublicKeySpki(context: Context, spkiB64: String) {
-        if (spkiB64.isBlank()) return
+    /**
+     * Trust-On-First-Use (TOFU) pinning guard: stores a public key ONLY when no pinned key
+     * exists yet. Refuses to overwrite an existing pinned key with a different replacement key.
+     * Returns true if the candidate matches the active pinned key (or was pinned on first use).
+     */
+    fun pinAlertPublicKeyIfUnset(context: Context, candidateSpkiB64: String): Boolean {
+        val candidate = candidateSpkiB64.trim()
+        if (candidate.isBlank()) return false
+        val currentPinned = getAlertPublicKeySpki(context)
+        if (currentPinned.isNotBlank()) {
+            return currentPinned == candidate
+        }
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        prefs.edit().putString(KEY_ALERT_PUBKEY_SPKI, spkiB64.trim()).apply()
+        prefs.edit().putString(KEY_ALERT_PUBKEY_SPKI, candidate).apply()
+        return true
     }
 }
 
@@ -238,25 +256,30 @@ class BackendSyncClient(private val context: Context) {
         AegisDatabase.getInstance(context).aegisDao().clearCitizenReports()
     }
 
-    /** Fetch & pin backend's ECDSA P-256 public key (SPKI Base64) for offline cryptographic verification. */
+    /**
+     * Return the pinned backend ECDSA P-256 public key (SPKI Base64).
+     * Never blindly trusts a replacement key from the network: if a key is already pinned
+     * (either via BuildConfig or TOFU), any mismatched network key is rejected and the pinned key stands.
+     */
     suspend fun fetchAndPinAlertPublicKey(): String = withContext(Dispatchers.IO) {
-        if (!hasActiveInternet()) return@withContext AegisPreferences.getAlertPublicKeySpki(context)
+        val existingPinned = AegisPreferences.getAlertPublicKeySpki(context)
+        if (!hasActiveInternet()) return@withContext existingPinned
         val req = Request.Builder()
             .url("${AegisPreferences.getBackendUrl()}/monitoring/alerts/public-key/")
             .get()
             .build()
         return@withContext try {
             http.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@use AegisPreferences.getAlertPublicKeySpki(context)
+                if (!resp.isSuccessful) return@use existingPinned
                 val json = JSONObject(resp.body?.string() ?: "{}")
-                val pubKey = json.optString("public_key_spki_b64", "")
-                if (pubKey.isNotBlank()) {
-                    AegisPreferences.setAlertPublicKeySpki(context, pubKey)
+                val fetchedKey = json.optString("public_key_spki_b64", "").trim()
+                if (fetchedKey.isNotBlank()) {
+                    AegisPreferences.pinAlertPublicKeyIfUnset(context, fetchedKey)
                 }
-                pubKey.ifBlank { AegisPreferences.getAlertPublicKeySpki(context) }
+                AegisPreferences.getAlertPublicKeySpki(context)
             }
         } catch (_: Exception) {
-            AegisPreferences.getAlertPublicKeySpki(context)
+            existingPinned
         }
     }
 
@@ -342,6 +365,27 @@ class BackendSyncClient(private val context: Context) {
                     val sigHmac = item.optString("signature_hmac", "")
                     val sigEcdsa = item.optString("signature_ecdsa", "")
                     val alreadyStored = dao.hasAlert(alertId)
+                    val verified = AlertSignatureVerifier.verify(
+                        canonicalPayload = AlertSignatureVerifier.buildCanonicalPayload(
+                            alertId = alertId,
+                            recordClassification = item.optString("record_classification", "INTERNAL_ALERT"),
+                            hazardType = item.optString("hazard_type", "PUBLIC_SAFETY"),
+                            severity = item.optString("severity", "WARNING"),
+                            title = item.getString("title"),
+                            description = item.getString("description"),
+                            affectedArea = item.optString("affected_area", item.optString("region_code", "")),
+                            regionCode = item.optString("region_code", ""),
+                            sourceName = item.optString("source_name", "AEGIS Operations"),
+                            effectiveUntilUtc = item.getString("effective_until"),
+                            ttlHops = item.optInt("ttl_hops", 5),
+                        ),
+                        signatureEcdsaB64 = sigEcdsa,
+                        publicKeySpkiB64 = pubKey,
+                    )
+                    if (!verified) {
+                        // Reject unsigned, tampered, or wrong-key alerts — never store or notify
+                        continue
+                    }
                     val entity = AlertEntity(
                         alertId = alertId,
                         title = item.getString("title"),
@@ -359,29 +403,15 @@ class BackendSyncClient(private val context: Context) {
                         hopTraceCsv = deviceId,
                         signatureHmac = sigHmac,
                         signatureEcdsa = sigEcdsa,
-                        cryptographicallyVerified = AlertSignatureVerifier.verify(
-                            canonicalPayload = AlertSignatureVerifier.buildCanonicalPayload(
-                                alertId = alertId,
-                                recordClassification = item.optString("record_classification", "INTERNAL_ALERT"),
-                                hazardType = item.optString("hazard_type", "PUBLIC_SAFETY"),
-                                severity = item.optString("severity", "WARNING"),
-                                title = item.getString("title"),
-                                description = item.getString("description"),
-                                affectedArea = item.optString("affected_area", item.optString("region_code", "")),
-                                regionCode = item.optString("region_code", ""),
-                                sourceName = item.optString("source_name", "AEGIS Operations"),
-                                effectiveUntilUtc = item.getString("effective_until"),
-                                ttlHops = item.optInt("ttl_hops", 5),
-                            ),
-                            signatureEcdsaB64 = sigEcdsa,
-                            publicKeySpkiB64 = pubKey,
-                        ),
+                        cryptographicallyVerified = true,
                         deliveryStatus = AlertDeliveryStatus.ALERT_RECEIVED_SERVER,
                         sourceChannel = "SERVER",
                     )
+                    if (entity.toAlertEnvelope().isExpired()) {
+                        continue
+                    }
                     dao.upsertAlert(entity)
                     if (!alreadyStored) {
-                        val isExp = entity.toAlertEnvelope().isExpired()
                         AlertNotificationHelper.notifyNewAlert(
                             context = context,
                             alertId = alertId,
@@ -390,7 +420,7 @@ class BackendSyncClient(private val context: Context) {
                             description = entity.description,
                             viaNearbyPeer = false,
                             alreadyStoredInRoom = false,
-                            isExpired = isExp,
+                            isExpired = false,
                         )
                         postAlertReceipt(
                             alertId = alertId,
