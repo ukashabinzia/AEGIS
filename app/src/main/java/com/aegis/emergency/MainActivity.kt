@@ -22,7 +22,7 @@ class MainActivity : ComponentActivity() {
         val nearbyRelayManager = NearbyRelayManager.getInstance(applicationContext)
         enableEdgeToEdge()
         setContent {
-            AEGISTheme(darkTheme = true) {
+            AEGISTheme(darkTheme = false) {
                 AegisAppScreen(
                     nearbyManager = nearbyRelayManager,
                     openAlertsSignal = openAlertsTrigger.intValue,

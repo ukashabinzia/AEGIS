@@ -106,6 +106,7 @@ class IncidentListCreateView(generics.ListCreateAPIView):
             reporter_identifier=reporter_id,
             created_by=user,
             reported_at=data.get("reported_at"),
+            is_sos=is_emergency_sos,
         )
 
         detail_data = IncidentDetailSerializer(result.incident).data
@@ -154,22 +155,54 @@ class IncidentStatusUpdateView(APIView):
         serializer.is_valid(raise_exception=True)
 
         new_status = serializer.validated_data["status"]
+        override_severity = serializer.validated_data.get("severity")
         changed_by = request.user.username
-        reason = serializer.validated_data.get("reason", "")
+        reason = serializer.validated_data.get("reason", "").strip()
+
+        if override_severity and override_severity != incident.severity and not reason:
+            return Response(
+                {"detail": "A written reason is required to override incident severity/priority."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         previous_status = incident.status
+        previous_severity = incident.severity
         incident.status = new_status
 
-        priority = calculate_incident_priority(
-            incident_type=incident.incident_type,
-            reported_urgency=incident.severity,
-            report_count=incident.report_count,
-            is_active=incident.is_active,
-        )
-        incident.severity = priority.severity
-        incident.priority_score = priority.score
+        if override_severity and override_severity != previous_severity:
+            incident.severity = override_severity
+            severity_score_map = {
+                Incident.Severity.CRITICAL: 95,
+                Incident.Severity.HIGH: 75,
+                Incident.Severity.MEDIUM: 50,
+                Incident.Severity.LOW: 25,
+            }
+            incident.priority_score = severity_score_map.get(override_severity, incident.priority_score)
+            incident.priority_decision_reason = (
+                f"Admin override by {changed_by}: {previous_severity} -> {override_severity}. Reason: {reason}"
+            )
+            audit_reason = f"[Severity {previous_severity} -> {override_severity}] {reason}"
+        else:
+            priority = calculate_incident_priority(
+                incident_type=incident.incident_type,
+                reported_urgency=incident.severity,
+                report_count=incident.report_count,
+                is_active=incident.is_active,
+                is_sos=incident.is_sos,
+            )
+            incident.severity = priority.severity
+            incident.priority_score = priority.score
+            incident.priority_decision_reason = priority.decision_reason
+            audit_reason = reason
+
         incident.save(
-            update_fields=["status", "severity", "priority_score", "updated_at"]
+            update_fields=[
+                "status",
+                "severity",
+                "priority_score",
+                "priority_decision_reason",
+                "updated_at",
+            ]
         )
 
         IncidentStatusHistory.objects.create(
@@ -177,7 +210,7 @@ class IncidentStatusUpdateView(APIView):
             previous_status=previous_status,
             new_status=new_status,
             changed_by=changed_by,
-            reason=reason,
+            reason=audit_reason,
         )
 
         return Response(IncidentDetailSerializer(incident).data, status=status.HTTP_200_OK)
@@ -280,6 +313,49 @@ class RecommendationApproveView(APIView):
                 ),
                 "recommendation": RescueRecommendationSerializer(recommendation).data,
                 "assignment": assignment_data,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class RecommendationRejectView(APIView):
+    """POST /api/v1/recommendations/{id}/reject/ — Admin only; records audit history."""
+
+    permission_classes = [IsAegisAdmin]
+
+    @transaction.atomic
+    def post(self, request, pk):
+        recommendation = get_object_or_404(
+            RescueRecommendation.objects.select_related("incident", "recommended_team"),
+            pk=pk,
+        )
+        if recommendation.approval_status == RescueRecommendation.ApprovalStatus.REJECTED:
+            return Response(
+                {
+                    "detail": "Recommendation has already been rejected.",
+                    "recommendation": RescueRecommendationSerializer(recommendation).data,
+                },
+                status=status.HTTP_200_OK,
+            )
+        review_notes = str(request.data.get("review_notes", "")).strip()[:1000]
+        recommendation.approval_status = RescueRecommendation.ApprovalStatus.REJECTED
+        recommendation.reviewed_by = request.user.username
+        recommendation.review_notes = review_notes or "Rejected by administrator."
+        recommendation.reviewed_at = timezone.now()
+        recommendation.save(
+            update_fields=["approval_status", "reviewed_by", "review_notes", "reviewed_at"]
+        )
+        IncidentStatusHistory.objects.create(
+            incident=recommendation.incident,
+            previous_status=recommendation.incident.status,
+            new_status=recommendation.incident.status,
+            changed_by=request.user.username,
+            reason=f"Recommendation rejected: {recommendation.review_notes}",
+        )
+        return Response(
+            {
+                "detail": "Recommendation rejected and logged in audit history.",
+                "recommendation": RescueRecommendationSerializer(recommendation).data,
             },
             status=status.HTTP_200_OK,
         )

@@ -1,6 +1,7 @@
 """Offline message synchronization and idempotency ledger models."""
 
 import uuid
+from django.conf import settings
 from django.db import models
 from incidents.models import Incident, IncidentReport
 
@@ -10,6 +11,7 @@ class OfflineSyncRecord(models.Model):
 
     class MessageType(models.TextChoices):
         SOS_REPORT = "SOS_REPORT", "SOS Report"
+        INCIDENT_REPORT = "INCIDENT_REPORT", "Ordinary Incident Report"
         STATUS_UPDATE = "STATUS_UPDATE", "Status Update"
 
     class ProcessingStatus(models.TextChoices):
@@ -23,10 +25,22 @@ class OfflineSyncRecord(models.Model):
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     message_id = models.UUIDField(unique=True, db_index=True)
+    protocol_version = models.CharField(max_length=32, blank=True, default="AEGIS-DTN-1.0")
     message_type = models.CharField(
         max_length=32, choices=MessageType.choices, default=MessageType.SOS_REPORT
     )
     sender_device_id = models.CharField(max_length=128, db_index=True)
+    original_device_id = models.CharField(max_length=128, blank=True, default="", db_index=True)
+    original_user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="e2e_sync_records",
+    )
+    is_e2e_encrypted = models.BooleanField(default=False)
+    signature_verified = models.BooleanField(default=False)
+    relay_chain = models.JSONField(default=list, blank=True)
     payload = models.JSONField(default=dict)
     incident = models.ForeignKey(
         Incident,

@@ -5,6 +5,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import com.aegis.emergency.crypto.DeviceIdentityCrypto
 import com.aegis.emergency.data.local.AegisDatabase
 import com.aegis.emergency.data.local.AlertDeliveryStatus
 import com.aegis.emergency.data.local.AlertEntity
@@ -204,7 +205,17 @@ class NearbyRelayManager private constructor(private val context: Context) {
 
         override fun onDisconnected(endpointId: String) {
             _peers.value = _peers.value - endpointId
-            _statusText.value = "Peer disconnected (${_peers.value.values.count { it.connected }} active)"
+            _statusText.value = "Nearby peer disconnected (${_peers.value.values.count { it.connected }} active)"
+            // Automatically re-arm discovery to reconnect or find alternative nearby peers
+            if (_isRunning.value) {
+                discoveryBackoffIndex = 0
+                scope.launch {
+                    delay(2_000L)
+                    if (_isRunning.value) {
+                        startAdvertisingAndDiscovery(isRefresh = true)
+                    }
+                }
+            }
         }
     }
 
@@ -574,7 +585,15 @@ class NearbyRelayManager private constructor(private val context: Context) {
             }
 
             // 1. Persist locally first as PEER_RECEIVED and emit genuine RELAY_ACK
-            val relayed = incoming.withRelayHop(localDeviceId)
+            // Append signed relay hop metadata WITHOUT modifying the immutable original E2E envelope
+            val prevPeer = _peers.value[endpointId]?.peerName?.removePrefix("AEGIS:") ?: ""
+            val relayed = incoming.withRelayHop(
+                relayDeviceId = localDeviceId,
+                previousHop = prevPeer,
+                relaySignatureProvider = { canonicalHop ->
+                    DeviceIdentityCrypto.signCanonical(canonicalHop)
+                },
+            )
             dao.markSeen(SeenMessageEntity(messageId = relayed.messageId))
             dao.upsertOutbox(relayed.toOutboxEntity(DeliveryStatus.PEER_RECEIVED))
             val ack = AegisEnvelope.buildRelayAckJson(relayed.messageId, localDeviceId)

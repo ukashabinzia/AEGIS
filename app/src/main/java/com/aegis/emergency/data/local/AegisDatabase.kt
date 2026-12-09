@@ -14,7 +14,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         AlertEntity::class,
         CitizenReportEntity::class,
     ],
-    version = 4,
+    version = 5,
     exportSchema = false,
 )
 abstract class AegisDatabase : RoomDatabase() {
@@ -92,6 +92,15 @@ abstract class AegisDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE outbox_messages ADD COLUMN messageType TEXT NOT NULL DEFAULT 'SOS_REPORT'")
+                db.execSQL("ALTER TABLE outbox_messages ADD COLUMN isSos INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE outbox_messages ADD COLUMN encryptedEnvelopeJson TEXT")
+                db.execSQL("ALTER TABLE citizen_reports ADD COLUMN isSos INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
         fun getInstance(context: Context): AegisDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -99,7 +108,7 @@ abstract class AegisDatabase : RoomDatabase() {
                     AegisDatabase::class.java,
                     "aegis_offline_dtn.db",
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                     .build()
                     .also { INSTANCE = it }
             }

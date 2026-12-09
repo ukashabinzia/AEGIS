@@ -20,6 +20,7 @@ import type {
   PublicAlertItem,
   RescueRecommendationItem,
   RescueTeamItem,
+  Severity,
   StationOperationalStatus,
   StationType,
   SyncBatchResponse,
@@ -95,7 +96,7 @@ export const aegisApi = {
     }),
   updateIncidentStatus: (
     id: string,
-    payload: { status: IncidentStatus; reason: string }
+    payload: { status: IncidentStatus; severity?: Severity; reason: string }
   ) =>
     apiRequest<IncidentDetail>(`/incidents/${id}/status/`, {
       method: "PATCH",
@@ -162,6 +163,14 @@ export const aegisApi = {
       recommendation: RescueRecommendationItem;
       assignment: TeamAssignmentItem | null;
     }>(`/recommendations/${id}/approve/`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  rejectRecommendation: (id: string, payload: { review_notes: string }) =>
+    apiRequest<{
+      detail: string;
+      recommendation: RescueRecommendationItem;
+    }>(`/recommendations/${id}/reject/`, {
       method: "POST",
       body: JSON.stringify(payload),
     }),

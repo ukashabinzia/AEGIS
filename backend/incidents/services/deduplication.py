@@ -100,6 +100,7 @@ def ingest_incident_report(
     reporter_identifier: str = "",
     created_by=None,
     reported_at: datetime | None = None,
+    is_sos: bool = False,
     is_demo_data: bool = False,
     run_auto_agents: bool = True,
 ) -> IngestionResult:
@@ -127,6 +128,8 @@ def ingest_incident_report(
             source=source,
         )
         matched_incident.report_count += 1
+        effective_is_sos = bool(matched_incident.is_sos or is_sos)
+        matched_incident.is_sos = effective_is_sos
 
         highest_urgency = reported_urgency
         if SEVERITY_RANK.get(matched_incident.severity, 0) > SEVERITY_RANK.get(
@@ -139,11 +142,20 @@ def ingest_incident_report(
             reported_urgency=highest_urgency,
             report_count=matched_incident.report_count,
             is_active=matched_incident.is_active,
+            is_sos=effective_is_sos,
         )
         matched_incident.severity = priority.severity
         matched_incident.priority_score = priority.score
+        matched_incident.priority_decision_reason = priority.decision_reason
         matched_incident.save(
-            update_fields=["report_count", "severity", "priority_score", "updated_at"]
+            update_fields=[
+                "report_count",
+                "is_sos",
+                "severity",
+                "priority_score",
+                "priority_decision_reason",
+                "updated_at",
+            ]
         )
 
         result = IngestionResult(
@@ -160,6 +172,7 @@ def ingest_incident_report(
             reported_urgency=reported_urgency,
             report_count=1,
             is_active=True,
+            is_sos=is_sos,
         )
         incident = Incident.objects.create(
             incident_type=incident_type,
@@ -168,11 +181,13 @@ def ingest_incident_report(
             longitude=longitude,
             severity=priority.severity,
             priority_score=priority.score,
+            priority_decision_reason=priority.decision_reason,
             status=Incident.Status.REPORTED,
             source=source,
             reporter_identifier=reporter_identifier,
             created_by=created_by if (created_by and created_by.is_authenticated) else None,
             report_count=1,
+            is_sos=is_sos,
             is_demo_data=is_demo_data,
         )
         report = IncidentReport.objects.create(

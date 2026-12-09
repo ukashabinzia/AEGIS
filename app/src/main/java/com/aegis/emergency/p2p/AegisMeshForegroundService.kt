@@ -13,6 +13,7 @@ import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.aegis.emergency.MainActivity
+import com.aegis.emergency.data.sync.AegisPreferences
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
@@ -34,6 +35,7 @@ class AegisMeshForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            AegisPreferences.setAutoMeshEnabled(applicationContext, false)
             NearbyRelayManager.getInstance(applicationContext).stopMeshRadio()
             _serviceRunning.value = false
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -41,9 +43,10 @@ class AegisMeshForegroundService : Service() {
             return START_NOT_STICKY
         }
 
+        AegisPreferences.setAutoMeshEnabled(applicationContext, true)
         val notification = buildNotification(
-            "AEGIS Offline Mesh Active",
-            "Searching for nearby AEGIS devices & guarding offline SOS queue.",
+            "AEGIS Emergency Relay Active",
+            "Automatically guarding offline SOS & alert delivery.",
         )
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -58,7 +61,7 @@ class AegisMeshForegroundService : Service() {
 
         _serviceRunning.value = true
         NearbyRelayManager.getInstance(applicationContext).startMeshRadio()
-        return START_NOT_STICKY
+        return START_STICKY
     }
 
     override fun onDestroy() {

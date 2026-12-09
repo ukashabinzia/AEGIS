@@ -2,8 +2,12 @@ package com.aegis.emergency.ui
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -33,6 +37,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -57,6 +62,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import com.aegis.emergency.crypto.DeviceIdentityCrypto
 import com.aegis.emergency.data.auth.AuthenticatedCitizen
 import com.aegis.emergency.data.auth.SecureAuthStorage
 import com.aegis.emergency.data.local.AegisDatabase
@@ -71,26 +77,24 @@ import com.aegis.emergency.data.sync.BackendSyncClient
 import com.aegis.emergency.data.sync.SyncWorker
 import com.aegis.emergency.data.sync.toAlertEnvelope
 import com.aegis.emergency.data.sync.toOutboxEntity
-import java.security.MessageDigest
 import com.aegis.emergency.p2p.AegisMeshForegroundService
 import com.aegis.emergency.p2p.NearbyRelayManager
-import com.aegis.emergency.protocol.AegisEnvelope
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
 import com.google.android.gms.tasks.CancellationTokenSource
 import kotlinx.coroutines.launch
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import java.security.MessageDigest
 
-private val NavyBg = Color(0xFF060A13)
-private val GlassSurface = Color(0xCC111827)
-private val GlassBorder = Color(0x3394A3B8)
-private val EmergencyRed = Color(0xFFDC2626)
-private val AccentSky = Color(0xFF38BDF8)
-private val AccentEmerald = Color(0xFF10B981)
-private val AccentAmber = Color(0xFFFBBF24)
-private val AccentMuted = Color(0xFF94A3B8)
+// AEGIS Minimalist Emergency Palette
+private val EmergencyRed = Color(0xFFD92D3A)
+private val LightBg = Color(0xFFF7F8FA)
+private val CardSurface = Color(0xFFFFFFFF)
+private val SubtleBorder = Color(0xFFE5E7EB)
+private val MainText = Color(0xFF20242B)
+private val SecondaryText = Color(0xFF737B87)
+private val SuccessGreen = Color(0xFF23865B)
+private val WarningAmber = Color(0xFFD97706)
+private val InfoBlue = Color(0xFF2563EB)
 
 private val EMERGENCY_CATEGORIES = listOf(
     "MEDICAL" to "Medical",
@@ -99,31 +103,15 @@ private val EMERGENCY_CATEGORIES = listOf(
     "EARTHQUAKE" to "Earthquake",
     "STRUCTURAL_COLLAPSE" to "Collapse",
     "LANDSLIDE" to "Landslide",
-    "OTHER" to "Other / Rescue",
+    "OTHER" to "Other",
 )
 
-private fun formatEpochTime(epochMs: Long?): String {
-    if (epochMs == null || epochMs <= 0L) return "Not attempted"
-    val fmt = SimpleDateFormat("HH:mm:ss", Locale.US)
-    return fmt.format(Date(epochMs))
-}
+private val REPORT_URGENCIES = listOf(
+    "LOW" to "Low",
+    "MEDIUM" to "Medium",
+    "HIGH" to "High",
+)
 
-private fun statusColor(status: String): Color = when (status) {
-    DeliveryStatus.SYNCED_SERVER, "RESOLVED" -> AccentEmerald
-    DeliveryStatus.ACK_RECEIVED, "VERIFIED", "IN_PROGRESS" -> AccentSky
-    DeliveryStatus.PEER_RECEIVED, DeliveryStatus.QUEUED_FOR_CLOUD, "DISPATCH_PENDING" -> AccentAmber
-    DeliveryStatus.RETRY_PENDING, DeliveryStatus.SEARCHING_FOR_PEERS -> Color(0xFFF97316)
-    DeliveryStatus.DELIVERY_FAILED, DeliveryStatus.EXPIRED, "FALSE_ALARM" -> Color(0xFFF87171)
-    else -> AccentMuted
-}
-
-private fun formatClassificationLabel(classification: String): String = when (classification) {
-    "OFFICIAL_WARNING" -> "Verified Official Government Alert"
-    "PREDICTED_RISK" -> "Forecast-Based Risk Notice"
-    else -> "Internal AEGIS Operations Alert"
-}
-
-@SuppressLint("MissingPermission")
 @Composable
 fun AegisAppScreen(
     nearbyManager: NearbyRelayManager,
@@ -137,25 +125,29 @@ fun AegisAppScreen(
     val authStorage = remember { SecureAuthStorage(context) }
     val deviceId = remember { AegisPreferences.getOrCreateDeviceId(context) }
 
-    var authChecked by remember { mutableStateOf(false) }
-    var currentUser by remember { mutableStateOf<AuthenticatedCitizen?>(authStorage.getUser()) }
+    var currentUser by remember { mutableStateOf(authStorage.getUser()) }
+    var checkingSession by remember { mutableStateOf(currentUser != null) }
 
     LaunchedEffect(Unit) {
-        val verified = syncClient.verifySessionIfOnline()
-        currentUser = verified
-        authChecked = true
-        if (verified != null && syncClient.hasActiveInternet()) {
+        if (currentUser != null) {
+            currentUser = syncClient.verifySessionIfOnline()
+        }
+        checkingSession = false
+        if (currentUser != null && syncClient.hasActiveInternet()) {
+            syncClient.bootstrapDeviceCryptoIdentity()
             syncClient.fetchAndStoreActiveAlerts()
             syncClient.fetchMySubmittedReports()
         }
     }
 
-    if (!authChecked) {
+    if (checkingSession) {
         Box(
-            modifier = Modifier.fillMaxSize().background(NavyBg),
+            modifier = Modifier
+                .fillMaxSize()
+                .background(LightBg),
             contentAlignment = Alignment.Center,
         ) {
-            Text("Verifying AEGIS session...", color = AccentMuted, fontSize = 14.sp)
+            Text("Verifying AEGIS session...", color = SecondaryText, fontSize = 14.sp)
         }
         return
     }
@@ -167,6 +159,7 @@ fun AegisAppScreen(
                 currentUser = user
                 scope.launch {
                     if (syncClient.hasActiveInternet()) {
+                        syncClient.bootstrapDeviceCryptoIdentity()
                         syncClient.fetchAndStoreActiveAlerts()
                         syncClient.fetchMySubmittedReports()
                         nearbyManager.forwardActiveAlertsToConnectedPeers()
@@ -193,63 +186,21 @@ fun AegisAppScreen(
         if (openAlertsSignal > 0) selectedTab = 1
     }
 
-    var incidentType by remember { mutableStateOf("MEDICAL") }
-    var description by remember { mutableStateOf("") }
-    // Never invent fake GPS coordinates: start null until real GPS is captured or entered manually
+    // Location state (never invented; null until real GPS or manual entry)
     var latitude by remember { mutableStateOf<Double?>(null) }
     var longitude by remember { mutableStateOf<Double?>(null) }
     var accuracyMeters by remember { mutableStateOf<Float?>(null) }
-    var gpsStatus by remember { mutableStateOf("Location not captured yet") }
-    var manualLocationMode by remember { mutableStateOf(false) }
-    var manualLatText by remember { mutableStateOf("") }
-    var manualLonText by remember { mutableStateOf("") }
-    var feedback by remember { mutableStateOf<String?>(null) }
-    var reportsSubTab by remember { mutableIntStateOf(0) } // 0 = Server Reports, 1 = Local Queue
-    var selectedAlertForDetails by remember { mutableStateOf<AlertEntity?>(null) }
-    val pinnedPublicKeySpki = remember { AegisPreferences.getAlertPublicKeySpki(context) }
+    var gpsStatus by remember { mutableStateOf("Locating GPS...") }
 
-    fun captureLiveGps() {
-        val hasFine = ContextCompat.checkSelfPermission(
-            context, Manifest.permission.ACCESS_FINE_LOCATION
-        ) == PackageManager.PERMISSION_GRANTED
-        val hasCoarse = ContextCompat.checkSelfPermission(
-            context, Manifest.permission.ACCESS_COARSE_LOCATION
-        ) == PackageManager.PERMISSION_GRANTED
-        if (!hasFine && !hasCoarse) {
-            gpsStatus = "Location permission denied — use Manual Coordinates fallback below."
-            manualLocationMode = true
-            return
-        }
-        gpsStatus = "Acquiring GPS fix..."
-        val fused = LocationServices.getFusedLocationProviderClient(context)
-        val cts = CancellationTokenSource()
-        fused.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, cts.token)
-            .addOnSuccessListener { loc ->
-                if (loc != null) {
-                    latitude = loc.latitude
-                    longitude = loc.longitude
-                    accuracyMeters = if (loc.hasAccuracy()) loc.accuracy else null
-                    val accText = accuracyMeters?.let { " (±${it.toInt()}m)" } ?: ""
-                    gpsStatus = "GPS locked: ${"%.5f".format(loc.latitude)}, ${"%.5f".format(loc.longitude)}$accText"
-                } else {
-                    fused.lastLocation.addOnSuccessListener { last ->
-                        if (last != null) {
-                            latitude = last.latitude
-                            longitude = last.longitude
-                            accuracyMeters = if (last.hasAccuracy()) last.accuracy else null
-                            gpsStatus = "Last known GPS: ${"%.5f".format(last.latitude)}, ${"%.5f".format(last.longitude)}"
-                        } else {
-                            gpsStatus = "GPS unavailable indoors — enter Manual Coordinates below."
-                            manualLocationMode = true
-                        }
-                    }
-                }
-            }
-            .addOnFailureListener {
-                gpsStatus = "GPS unavailable — enter Manual Coordinates below."
-                manualLocationMode = true
-            }
-    }
+    // Separate SOS vs Ordinary Incident Report modals
+    var showSosDialog by remember { mutableStateOf(false) }
+    var showReportDialog by remember { mutableStateOf(false) }
+    var selectedAlertForDetails by remember { mutableStateOf<AlertEntity?>(null) }
+    var feedbackBanner by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
+    var showAdvancedDiagnostics by remember { mutableStateOf(false) }
+    var permissionsMissing by remember { mutableStateOf(false) }
+
+    val pinnedPublicKeySpki = remember { AegisPreferences.getAlertPublicKeySpki(context) }
 
     val requiredPermissions = remember {
         buildList {
@@ -267,64 +218,117 @@ fun AegisAppScreen(
         }.toTypedArray()
     }
 
+    fun hasAllCorePermissions(): Boolean {
+        return requiredPermissions.all { perm ->
+            ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    fun captureLiveGps() {
+        val hasFine = ContextCompat.checkSelfPermission(
+            context, Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        val hasCoarse = ContextCompat.checkSelfPermission(
+            context, Manifest.permission.ACCESS_COARSE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasFine && !hasCoarse) {
+            gpsStatus = "Location permission needed"
+            return
+        }
+        try {
+            val fused = LocationServices.getFusedLocationProviderClient(context)
+            val cts = CancellationTokenSource()
+            @SuppressLint("MissingPermission")
+            val task = fused.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, cts.token)
+            task.addOnSuccessListener { loc ->
+                if (loc != null) {
+                    latitude = loc.latitude
+                    longitude = loc.longitude
+                    accuracyMeters = loc.accuracy
+                    gpsStatus = "GPS Ready (${"%.4f".format(loc.latitude)}, ${"%.4f".format(loc.longitude)} · ±${loc.accuracy.toInt()}m)"
+                } else {
+                    @SuppressLint("MissingPermission")
+                    val lastTask = fused.lastLocation
+                    lastTask.addOnSuccessListener { last ->
+                        if (last != null) {
+                            latitude = last.latitude
+                            longitude = last.longitude
+                            accuracyMeters = last.accuracy
+                            gpsStatus = "GPS Ready (${"%.4f".format(last.latitude)}, ${"%.4f".format(last.longitude)})"
+                        } else {
+                            gpsStatus = "GPS signal unavailable — manual coordinates available"
+                        }
+                    }
+                }
+            }.addOnFailureListener {
+                gpsStatus = "GPS unavailable — manual coordinates available"
+            }
+        } catch (_: Exception) {
+            gpsStatus = "GPS unavailable"
+        }
+    }
+
     val permLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { grants ->
-        val locGranted = grants[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
-            grants[Manifest.permission.ACCESS_COARSE_LOCATION] == true
-        if (locGranted) {
-            captureLiveGps()
-        } else {
-            gpsStatus = "Location permission denied — manual coordinates remain available."
-            manualLocationMode = true
-        }
-        val nearbyReady = grants.entries
-            .filter {
-                it.key != Manifest.permission.POST_NOTIFICATIONS &&
-                    it.key != Manifest.permission.ACCESS_FINE_LOCATION &&
-                    it.key != Manifest.permission.ACCESS_COARSE_LOCATION
-            }
-            .all { it.value }
-        if (nearbyReady) {
+    ) {
+        permissionsMissing = !hasAllCorePermissions()
+        captureLiveGps()
+        if (AegisPreferences.isAutoMeshEnabled(context)) {
             AegisMeshForegroundService.start(context)
         }
     }
 
-    fun submitEmergencyReport() {
-        val resolvedLat = if (manualLocationMode) manualLatText.toDoubleOrNull() else latitude
-        val resolvedLon = if (manualLocationMode) manualLonText.toDoubleOrNull() else longitude
-        if (resolvedLat == null || resolvedLon == null || resolvedLat !in -90.0..90.0 || resolvedLon !in -180.0..180.0) {
-            feedback = "Capture live GPS or enter valid manual coordinates before submitting."
-            manualLocationMode = true
-            return
+    // Automatic P2P & GPS initialization on launch whenever permissions are already granted
+    LaunchedEffect(user.userId) {
+        val allGranted = hasAllCorePermissions()
+        permissionsMissing = !allGranted
+        captureLiveGps()
+        if (allGranted && AegisPreferences.isAutoMeshEnabled(context) && !fgServiceRunning) {
+            AegisMeshForegroundService.start(context)
         }
-        val text = description.trim().ifBlank {
-            "Emergency SOS requested by ${user.fullName} (${user.username})."
+        if (syncClient.hasActiveInternet()) {
+            syncClient.bootstrapDeviceCryptoIdentity()
+            syncClient.syncPendingBatch(manualTrigger = false)
+            syncClient.fetchAndStoreActiveAlerts()
+            syncClient.fetchMySubmittedReports()
         }
+    }
+
+    fun submitProtectedMessage(
+        isSos: Boolean,
+        category: String,
+        urgency: String,
+        desc: String,
+        lat: Double,
+        lon: Double,
+    ) {
         scope.launch {
-            val env = AegisEnvelope.createNewSos(
-                originDeviceId = "${user.fullName} (${user.username})|$deviceId",
-                incidentType = incidentType,
-                description = text,
-                latitude = resolvedLat,
-                longitude = resolvedLon,
-                priority = "CRITICAL",
+            if (syncClient.hasActiveInternet() && AegisPreferences.getBackendRsaPublicKeySpki(context).isBlank()) {
+                syncClient.bootstrapDeviceCryptoIdentity()
+            }
+            val env = syncClient.createProtectedCitizenEnvelope(
+                user = user,
+                incidentType = category,
+                description = desc,
+                latitude = lat,
+                longitude = lon,
+                isSos = isSos,
+                reportedUrgency = if (isSos) "CRITICAL" else urgency,
             )
-            // 1. Always persist locally in Room before any transmission attempt
             dao.markSeen(SeenMessageEntity(messageId = env.messageId))
             dao.upsertOutbox(env.toOutboxEntity(DeliveryStatus.SAVED_LOCAL))
-            description = ""
 
+            val label = if (isSos) "Emergency SOS" else "Incident Report"
             if (syncClient.hasActiveInternet()) {
                 dao.updateDeliveryStatus(env.messageId, DeliveryStatus.QUEUED_FOR_CLOUD)
                 val outcome = syncClient.syncPendingBatch(manualTrigger = false)
                 if (outcome.syncedCount > 0 && dao.getDeliveryStatus(env.messageId) == DeliveryStatus.SYNCED_SERVER) {
                     syncClient.fetchMySubmittedReports()
-                    feedback = "Confirmed by AEGIS backend (SYNCED_SERVER)."
+                    feedbackBanner = true to "$label accepted by AEGIS Command Centre (${if (env.isE2EEncrypted) "E2E Encrypted & Signed" else "Authenticated"})."
                 } else {
                     SyncWorker.enqueueWhenOnline(context, replaceExisting = false)
                     nearbyManager.onNewSosQueued()
-                    feedback = "Backend unreachable — saved as QUEUED_FOR_CLOUD & attempting Nearby peer relay."
+                    feedbackBanner = true to "$label saved locally and queued for automatic relay & cloud sync."
                 }
             } else {
                 SyncWorker.enqueueWhenOnline(context, replaceExisting = false)
@@ -333,45 +337,59 @@ fun AegisAppScreen(
                         dao.updateDeliveryStatus(env.messageId, DeliveryStatus.SEARCHING_FOR_PEERS)
                     }
                     nearbyManager.onNewSosQueued()
-                    feedback = if (peers.values.any { it.connected }) {
-                        "Offline — saved locally and relaying to connected peer (awaiting RELAY_ACK)."
+                    feedbackBanner = true to if (peers.values.any { it.connected }) {
+                        "$label saved offline and encrypted for nearby relay (awaiting peer ACK)."
                     } else {
-                        "Offline — saved locally; searching for nearby AEGIS peers."
+                        "$label saved offline. Automatic nearby relay is searching for AEGIS devices."
                     }
                 } else {
-                    feedback = "Offline — SAVED_LOCAL. Start Offline Mesh to discover nearby AEGIS phones."
+                    feedbackBanner = true to "$label saved locally. Enable nearby permissions for automatic offline relay."
                 }
             }
         }
     }
 
     Scaffold(
-        containerColor = NavyBg,
+        containerColor = LightBg,
         bottomBar = {
-            NavigationBar(containerColor = Color(0xFF0B1120)) {
+            NavigationBar(
+                containerColor = CardSurface,
+                tonalElevation = 2.dp,
+            ) {
+                val navColors = NavigationBarItemDefaults.colors(
+                    selectedIconColor = EmergencyRed,
+                    selectedTextColor = EmergencyRed,
+                    unselectedIconColor = SecondaryText,
+                    unselectedTextColor = SecondaryText,
+                    indicatorColor = EmergencyRed.copy(alpha = 0.10f),
+                )
                 NavigationBarItem(
                     selected = selectedTab == 0,
                     onClick = { selectedTab = 0 },
-                    icon = { Text("SOS", fontWeight = FontWeight.Bold) },
-                    label = { Text("Emergency") },
+                    colors = navColors,
+                    icon = { Text("SOS", fontWeight = FontWeight.ExtraBold, fontSize = 12.sp) },
+                    label = { Text("Home", fontSize = 11.sp) },
                 )
                 NavigationBarItem(
                     selected = selectedTab == 1,
                     onClick = { selectedTab = 1 },
-                    icon = { Text("${alerts.size}", fontWeight = FontWeight.Bold) },
-                    label = { Text("Alerts") },
+                    colors = navColors,
+                    icon = { Text("${alerts.size}", fontWeight = FontWeight.Bold, fontSize = 13.sp) },
+                    label = { Text("Alerts", fontSize = 11.sp) },
                 )
                 NavigationBarItem(
                     selected = selectedTab == 2,
                     onClick = { selectedTab = 2 },
-                    icon = { Text("${myReports.size + outbox.size}", fontWeight = FontWeight.Bold) },
-                    label = { Text("My Reports") },
+                    colors = navColors,
+                    icon = { Text("${myReports.size + outbox.count { it.deliveryStatus != DeliveryStatus.SYNCED_SERVER }}", fontWeight = FontWeight.Bold, fontSize = 13.sp) },
+                    label = { Text("My Reports", fontSize = 11.sp) },
                 )
                 NavigationBarItem(
                     selected = selectedTab == 3,
                     onClick = { selectedTab = 3 },
-                    icon = { Text("${peers.values.count { it.connected }}", fontWeight = FontWeight.Bold) },
-                    label = { Text("Mesh") },
+                    colors = navColors,
+                    icon = { Text("ID", fontWeight = FontWeight.Bold, fontSize = 12.sp) },
+                    label = { Text("Profile", fontSize = 11.sp) },
                 )
             }
         },
@@ -380,186 +398,312 @@ fun AegisAppScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            // Top Status Bar
+            // Minimal Top Header
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("AEGIS", color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.ExtraBold)
-                    Text("${user.fullName} (@${user.username})", color = AccentMuted, fontSize = 11.sp)
+                Column {
+                    Text("AEGIS", color = MainText, fontSize = 20.sp, fontWeight = FontWeight.Black, letterSpacing = 0.5.sp)
+                    Text(user.fullName, color = SecondaryText, fontSize = 12.sp)
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                     StatusPill(
-                        text = if (internetOnline) "NET: ON" else "NET: OFF",
-                        color = if (internetOnline) AccentEmerald else AccentAmber,
+                        text = if (internetOnline) "Online" else "Offline",
+                        color = if (internetOnline) SuccessGreen else WarningAmber,
                     )
-                    val apiLabel = when (backendReachability) {
-                        BackendReachability.REACHABLE -> "API: OK"
-                        BackendReachability.UNREACHABLE -> "API: DOWN"
-                        BackendReachability.UNKNOWN -> "API: ?"
+                    StatusPill(
+                        text = if (meshRunning || fgServiceRunning) "Relay Ready" else "Relay Setup",
+                        color = if (meshRunning || fgServiceRunning) InfoBlue else SecondaryText,
+                    )
+                }
+            }
+
+            // One-time setup banner ONLY if permissions are missing
+            if (permissionsMissing) {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = CardSurface),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, WarningAmber.copy(alpha = 0.45f), RoundedCornerShape(14.dp)),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Enable Automatic Emergency Relay", color = MainText, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                            Text(
+                                "Allow Location, Nearby & Notifications so offline SOS relays automatically.",
+                                color = SecondaryText,
+                                fontSize = 11.sp,
+                            )
+                        }
+                        Spacer(Modifier.size(8.dp))
+                        Button(
+                            onClick = { permLauncher.launch(requiredPermissions) },
+                            colors = ButtonDefaults.buttonColors(containerColor = EmergencyRed),
+                            shape = RoundedCornerShape(10.dp),
+                        ) {
+                            Text("Allow", fontSize = 11.sp, color = Color.White)
+                        }
                     }
-                    val apiColor = when (backendReachability) {
-                        BackendReachability.REACHABLE -> AccentEmerald
-                        BackendReachability.UNREACHABLE -> Color(0xFFF87171)
-                        BackendReachability.UNKNOWN -> AccentMuted
+                }
+            }
+
+            // Transient honest delivery banner
+            feedbackBanner?.let { (ok, msg) ->
+                Card(
+                    colors = CardDefaults.cardColors(
+                        containerColor = if (ok) SuccessGreen.copy(alpha = 0.08f) else EmergencyRed.copy(alpha = 0.08f)
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(
+                            1.dp,
+                            if (ok) SuccessGreen.copy(alpha = 0.35f) else EmergencyRed.copy(alpha = 0.35f),
+                            RoundedCornerShape(12.dp),
+                        ),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            msg,
+                            color = if (ok) SuccessGreen else EmergencyRed,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = { feedbackBanner = null }) {
+                            Text("Dismiss", color = SecondaryText, fontSize = 11.sp)
+                        }
                     }
-                    StatusPill(text = apiLabel, color = apiColor)
                 }
             }
 
             when (selectedTab) {
+                // 1. HOME SCREEN
                 0 -> {
                     Column(
-                        modifier = Modifier.verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
-                        // SOS Action Card
-                        Box(
+                        // Primary Emergency SOS Card
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = CardSurface),
+                            shape = RoundedCornerShape(20.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(22.dp))
-                                .background(GlassSurface)
-                                .border(1.dp, GlassBorder, RoundedCornerShape(22.dp))
-                                .padding(16.dp),
-                            contentAlignment = Alignment.Center,
+                                .border(1.dp, SubtleBorder, RoundedCornerShape(20.dp)),
                         ) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 24.dp, horizontal = 16.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Text(
+                                    "IMMEDIATE LIFE-SAFETY EMERGENCY",
+                                    color = EmergencyRed,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    letterSpacing = 0.8.sp,
+                                )
                                 Button(
-                                    onClick = { submitEmergencyReport() },
+                                    onClick = {
+                                        captureLiveGps()
+                                        showSosDialog = true
+                                    },
                                     shape = CircleShape,
                                     colors = ButtonDefaults.buttonColors(containerColor = EmergencyRed),
-                                    modifier = Modifier.size(124.dp),
+                                    modifier = Modifier.size(144.dp),
+                                    elevation = ButtonDefaults.buttonElevation(defaultElevation = 4.dp),
                                 ) {
                                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                        Text("SOS", fontSize = 26.sp, fontWeight = FontWeight.Black, color = Color.White)
-                                        Text("SEND HELP", fontSize = 10.sp, color = Color(0xFFFECACA))
+                                        Text("SOS", fontSize = 32.sp, fontWeight = FontWeight.Black, color = Color.White)
+                                        Text("CRITICAL HELP", fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFFFEE2E2))
                                     }
                                 }
-                                Spacer(Modifier.height(8.dp))
-                                Text(gpsStatus, color = AccentSky, fontSize = 11.sp)
                                 Text(
-                                    text = if (fgServiceRunning && meshRunning) {
-                                        "Offline Mesh ACTIVE · ${peers.values.count { it.connected }} peer(s) connected"
-                                    } else {
-                                        "Offline Mesh IDLE — tap Grant Permissions to enable Nearby discovery"
-                                    },
-                                    color = if (meshRunning) AccentEmerald else AccentAmber,
+                                    "Always routed as CRITICAL priority · End-to-End Encrypted",
+                                    color = SecondaryText,
                                     fontSize = 11.sp,
                                 )
-                                Spacer(Modifier.height(6.dp))
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    OutlinedButton(onClick = { permLauncher.launch(requiredPermissions) }) {
-                                        Text("Capture GPS & Start Mesh", color = Color.White, fontSize = 11.sp)
-                                    }
-                                    TextButton(onClick = { manualLocationMode = !manualLocationMode }) {
-                                        Text(
-                                            if (manualLocationMode) "Use GPS" else "Manual GPS",
-                                            color = AccentSky,
-                                            fontSize = 11.sp,
-                                        )
-                                    }
-                                }
                             }
                         }
 
-                        if (manualLocationMode) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedTextField(
-                                    value = manualLatText,
-                                    onValueChange = { manualLatText = it },
-                                    label = { Text("Latitude") },
-                                    modifier = Modifier.weight(1f),
-                                    singleLine = true,
-                                )
-                                OutlinedTextField(
-                                    value = manualLonText,
-                                    onValueChange = { manualLonText = it },
-                                    label = { Text("Longitude") },
-                                    modifier = Modifier.weight(1f),
-                                    singleLine = true,
-                                )
-                            }
-                        }
-
-                        Text("Incident Category", color = AccentMuted, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                        Row(
-                            modifier = Modifier.horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        // Separate Ordinary Incident Reporting Action (visually distinct from SOS)
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = CardSurface),
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(1.dp, SubtleBorder, RoundedCornerShape(16.dp))
+                                .clickable {
+                                    captureLiveGps()
+                                    showReportDialog = true
+                                },
                         ) {
-                            EMERGENCY_CATEGORIES.forEach { (code, label) ->
-                                val active = incidentType == code
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(16.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text("Report an Incident", color = MainText, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                                    Text(
+                                        "Non-life-threatening hazard, damage, or safety issue for triage review.",
+                                        color = SecondaryText,
+                                        fontSize = 12.sp,
+                                    )
+                                }
                                 OutlinedButton(
-                                    onClick = { incidentType = code },
-                                    colors = ButtonDefaults.outlinedButtonColors(
-                                        containerColor = if (active) Color(0x3338BDF8) else Color.Transparent,
-                                        contentColor = Color.White,
-                                    ),
+                                    onClick = {
+                                        captureLiveGps()
+                                        showReportDialog = true
+                                    },
+                                    shape = RoundedCornerShape(10.dp),
                                 ) {
-                                    Text(label, fontSize = 11.sp)
+                                    Text("Report", color = MainText, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                                 }
                             }
                         }
 
-                        OutlinedTextField(
-                            value = description,
-                            onValueChange = { description = it },
-                            label = { Text("Describe the emergency (linked to your account)") },
-                            modifier = Modifier.fillMaxWidth(),
-                            singleLine = false,
-                            maxLines = 3,
-                        )
-
-                        Button(
-                            onClick = { submitEmergencyReport() },
-                            colors = ButtonDefaults.buttonColors(containerColor = EmergencyRed),
-                            modifier = Modifier.fillMaxWidth().height(48.dp),
+                        // Location & Delivery Status Strip
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = CardSurface),
                             shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(1.dp, SubtleBorder, RoundedCornerShape(14.dp)),
                         ) {
-                            Text("Submit Emergency Report", fontWeight = FontWeight.Bold, color = Color.White)
+                            Column(
+                                modifier = Modifier.padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text("Location Status", color = MainText, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                                    TextButton(onClick = { captureLiveGps() }) {
+                                        Text("Refresh GPS", color = InfoBlue, fontSize = 11.sp)
+                                    }
+                                }
+                                Text(gpsStatus, color = SecondaryText, fontSize = 12.sp)
+                                Text(
+                                    if (internetOnline) {
+                                        "Internet connected · Also serving as an automatic relay gateway."
+                                    } else {
+                                        "Offline mode · Messages encrypt locally and relay automatically via nearby AEGIS phones."
+                                    },
+                                    color = if (internetOnline) SuccessGreen else WarningAmber,
+                                    fontSize = 11.sp,
+                                )
+                            }
                         }
 
-                        Text(
-                            "Privacy: Location is collected only when you grant permission or enter manual coordinates for an emergency report.",
-                            color = AccentMuted,
-                            fontSize = 10.sp,
-                        )
-
-                        feedback?.let { Text(it, color = AccentEmerald, fontSize = 12.sp) }
+                        // Quick Navigation Summary Row
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Card(
+                                colors = CardDefaults.cardColors(containerColor = CardSurface),
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .border(1.dp, SubtleBorder, RoundedCornerShape(14.dp))
+                                    .clickable { selectedTab = 1 },
+                            ) {
+                                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text("Active Alerts", color = SecondaryText, fontSize = 11.sp)
+                                    Text("${alerts.size}", color = MainText, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                                    Text("Verified warnings", color = SuccessGreen, fontSize = 11.sp)
+                                }
+                            }
+                            Card(
+                                colors = CardDefaults.cardColors(containerColor = CardSurface),
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .border(1.dp, SubtleBorder, RoundedCornerShape(14.dp))
+                                    .clickable { selectedTab = 2 },
+                            ) {
+                                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text("My Reports", color = SecondaryText, fontSize = 11.sp)
+                                    Text("${myReports.size}", color = MainText, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                                    val queued = outbox.count { it.deliveryStatus != DeliveryStatus.SYNCED_SERVER }
+                                    Text(
+                                        if (queued > 0) "$queued pending sync" else "All synced",
+                                        color = if (queued > 0) WarningAmber else SuccessGreen,
+                                        fontSize = 11.sp,
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
 
+                // 2. ALERTS SCREEN
                 1 -> {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text("Emergency Alerts (${alerts.size})", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                        Button(onClick = {
-                            scope.launch {
-                                val count = syncClient.fetchAndStoreActiveAlerts()
-                                nearbyManager.forwardActiveAlertsToConnectedPeers()
-                                feedback = if (count > 0) "Synced $count active alert(s)." else "No new server alerts (or offline)."
-                            }
-                        }) {
-                            Text("Refresh", fontSize = 11.sp)
+                        Text("Emergency Alerts (${alerts.size})", color = MainText, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                        OutlinedButton(
+                            onClick = {
+                                scope.launch {
+                                    val count = syncClient.fetchAndStoreActiveAlerts()
+                                    nearbyManager.forwardActiveAlertsToConnectedPeers()
+                                    feedbackBanner = true to if (count > 0) "Synced $count verified alert(s)." else "Alert list is up to date."
+                                }
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                        ) {
+                            Text("Refresh", color = MainText, fontSize = 12.sp)
                         }
                     }
-                    feedback?.let { Text(it, color = AccentSky, fontSize = 11.sp) }
 
                     if (alerts.isEmpty()) {
-                        Text(
-                            "No active emergency alerts stored. Verified alerts published by Command Centre appear here both online and via Nearby peer relay when offline.",
-                            color = AccentMuted,
-                            fontSize = 12.sp,
-                        )
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = CardSurface),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(1.dp, SubtleBorder, RoundedCornerShape(14.dp)),
+                        ) {
+                            Text(
+                                "No active emergency alerts. Verified warnings issued by AEGIS Command Centre appear here online and via automatic offline relay.",
+                                color = SecondaryText,
+                                fontSize = 13.sp,
+                                modifier = Modifier.padding(16.dp),
+                            )
+                        }
                     } else {
-                        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             items(alerts, key = { it.alertId }) { alert ->
                                 val verifiedNow = remember(alert.alertId, alert.signatureEcdsa, pinnedPublicKeySpki) {
                                     alert.cryptographicallyVerified &&
@@ -574,115 +718,112 @@ fun AegisAppScreen(
                             }
                         }
                     }
-
-                    selectedAlertForDetails?.let { detailAlert ->
-                        val detailVerified = remember(detailAlert.alertId, detailAlert.signatureEcdsa, pinnedPublicKeySpki) {
-                            detailAlert.cryptographicallyVerified &&
-                                detailAlert.toAlertEnvelope().verifyCryptographicSignature(pinnedPublicKeySpki)
-                        }
-                        AlertDetailDialog(
-                            alert = detailAlert,
-                            verifiedNow = detailVerified,
-                            pinnedPublicKeySpki = pinnedPublicKeySpki,
-                            onDismiss = { selectedAlertForDetails = null },
-                        )
-                    }
                 }
 
+                // 3. MY REPORTS SCREEN
                 2 -> {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
-                            onClick = { reportsSubTab = 0 },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = if (reportsSubTab == 0) AccentSky else GlassSurface,
-                            ),
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Text("My Reports (${myReports.size})", fontSize = 11.sp, color = Color.White)
-                        }
-                        Button(
-                            onClick = { reportsSubTab = 1 },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = if (reportsSubTab == 1) AccentSky else GlassSurface,
-                            ),
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Text("Sync Queue (${outbox.size})", fontSize = 11.sp, color = Color.White)
-                        }
-                    }
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("My Reports", color = MainText, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                        OutlinedButton(
                             onClick = {
                                 scope.launch {
                                     val outcome = syncClient.syncPendingBatch(manualTrigger = true)
                                     val fetched = syncClient.fetchMySubmittedReports()
-                                    feedback = "${outcome.message} Loaded $fetched server report(s)."
+                                    feedbackBanner = true to "${outcome.message} Loaded $fetched server report(s)."
                                 }
                             },
-                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp),
                         ) {
-                            Text("Sync & Refresh", fontSize = 11.sp)
-                        }
-                        OutlinedButton(
-                            onClick = { nearbyManager.triggerForwardToConnectedPeers() },
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Text("Relay Offline Queue", color = Color.White, fontSize = 11.sp)
+                            Text("Sync Now", color = MainText, fontSize = 12.sp)
                         }
                     }
 
-                    if (!internetOnline) {
-                        Text(
-                            "Offline mode: displaying locally cached reports & pending outbox.",
-                            color = AccentAmber,
-                            fontSize = 11.sp,
-                        )
+                    val pendingLocal = outbox.filter {
+                        it.originDeviceId == deviceId && it.deliveryStatus != DeliveryStatus.SYNCED_SERVER
                     }
-                    feedback?.let { Text(it, color = AccentSky, fontSize = 11.sp) }
 
-                    if (reportsSubTab == 0) {
-                        if (myReports.isEmpty()) {
-                            Text(
-                                "No synced reports found for your account yet. Submitted reports appear here after server confirmation.",
-                                color = AccentMuted,
-                                fontSize = 12.sp,
-                            )
-                        } else {
-                            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                items(myReports, key = { it.incidentId }) { rep ->
-                                    CitizenReportCard(report = rep, isOffline = !internetOnline)
-                                }
+                    LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        if (pendingLocal.isNotEmpty()) {
+                            item {
+                                Text(
+                                    "Pending Delivery (${pendingLocal.size})",
+                                    color = WarningAmber,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp,
+                                )
+                            }
+                            items(pendingLocal, key = { it.messageId }) { item ->
+                                PendingSubmissionCard(item = item)
                             }
                         }
-                    } else {
-                        if (outbox.isEmpty()) {
-                            Text("Local outbox is empty.", color = AccentMuted, fontSize = 12.sp)
-                        } else {
-                            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                items(outbox, key = { it.messageId }) { item ->
-                                    DiagnosticMessageCard(item = item, currentDeviceId = deviceId)
+
+                        item {
+                            Text(
+                                "Submitted Reports (${myReports.size})",
+                                color = SecondaryText,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 12.sp,
+                            )
+                        }
+
+                        if (myReports.isEmpty()) {
+                            item {
+                                Card(
+                                    colors = CardDefaults.cardColors(containerColor = CardSurface),
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .border(1.dp, SubtleBorder, RoundedCornerShape(14.dp)),
+                                ) {
+                                    Text(
+                                        if (internetOnline) {
+                                            "You have not submitted any reports yet."
+                                        } else {
+                                            "Offline — previously synced reports will appear here when cached."
+                                        },
+                                        color = SecondaryText,
+                                        fontSize = 13.sp,
+                                        modifier = Modifier.padding(16.dp),
+                                    )
                                 }
+                            }
+                        } else {
+                            items(myReports, key = { it.incidentId }) { report ->
+                                CitizenReportCard(report = report, isOffline = !internetOnline)
                             }
                         }
                     }
                 }
 
-                else -> {
+                // 4. PROFILE & SETTINGS SCREEN
+                3 -> {
+                    val keyFp = remember { DeviceIdentityCrypto.getKeyFingerprintShort() }
+                    val rsaKeyId = remember { AegisPreferences.getBackendRsaKeyId(context) }
+                    val pm = context.getSystemService(android.content.Context.POWER_SERVICE) as PowerManager
+                    val ignoringBatteryOpt = pm.isIgnoringBatteryOptimizations(context.packageName)
+
                     Column(
-                        modifier = Modifier.verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
+                        // Account Card
                         Card(
-                            colors = CardDefaults.cardColors(containerColor = GlassSurface),
+                            colors = CardDefaults.cardColors(containerColor = CardSurface),
                             shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier.fillMaxWidth().border(1.dp, GlassBorder, RoundedCornerShape(14.dp)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(1.dp, SubtleBorder, RoundedCornerShape(14.dp)),
                         ) {
-                            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text("Account Profile", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                                Text("Name: ${user.fullName}", color = Color(0xFFE2E8F0), fontSize = 12.sp)
-                                Text("Username: @${user.username} · Role: ${user.role}", color = AccentMuted, fontSize = 11.sp)
-                                Text("Device ID: $deviceId", color = AccentMuted, fontSize = 11.sp)
+                            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text("Citizen Account", color = SecondaryText, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                Text(user.fullName, color = MainText, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                                Text("@${user.username} · Role: ${user.role}", color = SecondaryText, fontSize = 12.sp)
                                 Spacer(Modifier.height(6.dp))
                                 OutlinedButton(
                                     onClick = {
@@ -691,56 +832,156 @@ fun AegisAppScreen(
                                             currentUser = null
                                         }
                                     },
+                                    shape = RoundedCornerShape(10.dp),
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
-                                    Text("Sign Out", color = Color(0xFFF87171), fontWeight = FontWeight.Bold)
+                                    Text("Sign Out", color = EmergencyRed, fontWeight = FontWeight.SemiBold)
                                 }
                             }
                         }
 
-                        Text("Offline Peer-to-Peer Mesh (Nearby Connections)", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                        Text(meshStatus, color = AccentSky, fontSize = 12.sp)
-                        Text(
-                            "Foreground Service: ${if (fgServiceRunning) "RUNNING (survives minimize/lock)" else "STOPPED"}",
-                            color = if (fgServiceRunning) AccentEmerald else AccentAmber,
-                            fontSize = 11.sp,
-                        )
-
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(
-                                onClick = {
-                                    if (meshRunning || fgServiceRunning) {
-                                        AegisMeshForegroundService.stop(context)
-                                    } else {
-                                        permLauncher.launch(requiredPermissions)
-                                    }
-                                },
-                                modifier = Modifier.weight(1f),
-                            ) {
-                                Text(if (meshRunning || fgServiceRunning) "Stop P2P Radio" else "Start P2P Radio", fontSize = 12.sp)
-                            }
-                            OutlinedButton(
-                                onClick = { nearbyManager.triggerForwardToConnectedPeers() },
-                                modifier = Modifier.weight(1f),
-                            ) {
-                                Text("Relay Queue & Alerts", color = Color.White, fontSize = 12.sp)
+                        // Device Cryptographic Identity Card
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = CardSurface),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(1.dp, SubtleBorder, RoundedCornerShape(14.dp)),
+                        ) {
+                            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text("End-to-End Security", color = MainText, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                    StatusPill(
+                                        text = if (rsaKeyId.isNotBlank()) "E2E ACTIVE" else "SYNC KEYS",
+                                        color = if (rsaKeyId.isNotBlank()) SuccessGreen else WarningAmber,
+                                    )
+                                }
+                                Text("Device Signing Key (AndroidKeyStore ECDSA P-256):", color = SecondaryText, fontSize = 11.sp)
+                                Text(keyFp, color = MainText, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                                Text(
+                                    "Backend Encryption Key: ${rsaKeyId.ifBlank { "Will sync automatically when online" }}",
+                                    color = SecondaryText,
+                                    fontSize = 11.sp,
+                                )
+                                Text(
+                                    "Alerts are verified offline using a pinned ECDSA P-256 public key. Outgoing SOS messages are RSA-3072 + AES-256-GCM encrypted and signed so intermediate relay phones cannot read or alter them.",
+                                    color = SecondaryText,
+                                    fontSize = 11.sp,
+                                )
                             }
                         }
 
-                        Text("Connected / Discovered Peers (${peers.size})", color = AccentMuted, fontSize = 12.sp)
-                        if (peers.isEmpty()) {
-                            Text(
-                                "No nearby AEGIS devices discovered yet. Discovery uses bounded backoff (20s -> 40s -> 60s -> 120s) to conserve battery while pending SOS exist.",
-                                color = AccentMuted,
-                                fontSize = 11.sp,
-                            )
-                        } else {
-                            peers.values.forEach { p ->
+                        // Background Reliability & Permissions Guidance
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = CardSurface),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(1.dp, SubtleBorder, RoundedCornerShape(14.dp)),
+                        ) {
+                            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("Background Reliability Setup", color = MainText, fontWeight = FontWeight.Bold, fontSize = 14.sp)
                                 Text(
-                                    "• ${p.peerName} — ${if (p.connected) "CONNECTED" else "DISCOVERED"}",
-                                    color = if (p.connected) AccentEmerald else AccentAmber,
-                                    fontSize = 12.sp,
+                                    "Android may pause background scanning in battery-saver mode. Granting permissions and excluding AEGIS from battery optimization improves offline relay reliability.",
+                                    color = SecondaryText,
+                                    fontSize = 11.sp,
                                 )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedButton(
+                                        onClick = { permLauncher.launch(requiredPermissions) },
+                                        modifier = Modifier.weight(1f),
+                                        shape = RoundedCornerShape(10.dp),
+                                    ) {
+                                        Text("Permissions", color = MainText, fontSize = 12.sp)
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            try {
+                                                val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                                                context.startActivity(intent)
+                                            } catch (_: Exception) {
+                                                try {
+                                                    val fallback = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                                        data = Uri.fromParts("package", context.packageName, null)
+                                                    }
+                                                    context.startActivity(fallback)
+                                                } catch (_: Exception) {
+                                                }
+                                            }
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                        shape = RoundedCornerShape(10.dp),
+                                    ) {
+                                        Text(
+                                            if (ignoringBatteryOpt) "Battery: Unrestricted" else "Battery Settings",
+                                            color = if (ignoringBatteryOpt) SuccessGreen else MainText,
+                                            fontSize = 11.sp,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        // Separate Collapsible Network Diagnostics (kept out of normal citizen screens)
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = CardSurface),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(1.dp, SubtleBorder, RoundedCornerShape(14.dp)),
+                        ) {
+                            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { showAdvancedDiagnostics = !showAdvancedDiagnostics },
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text("Advanced Network Diagnostics", color = SecondaryText, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                                    Text(if (showAdvancedDiagnostics) "Hide" else "Show", color = InfoBlue, fontSize = 12.sp)
+                                }
+                                if (showAdvancedDiagnostics) {
+                                    Text("Device ID: $deviceId", color = SecondaryText, fontSize = 11.sp)
+                                    Text("Backend API: ${AegisPreferences.getBackendUrl()}", color = SecondaryText, fontSize = 11.sp)
+                                    Text("API Reachability: ${backendReachability.name}", color = SecondaryText, fontSize = 11.sp)
+                                    Text("Foreground Relay Service: ${if (fgServiceRunning) "ACTIVE" else "IDLE"}", color = SecondaryText, fontSize = 11.sp)
+                                    Text("Connected Anonymous Relay Peers: ${peers.values.count { it.connected }}", color = SecondaryText, fontSize = 11.sp)
+                                    Text("Status: $meshStatus", color = SecondaryText, fontSize = 11.sp)
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                if (fgServiceRunning || meshRunning) {
+                                                    AegisMeshForegroundService.stop(context)
+                                                } else {
+                                                    permLauncher.launch(requiredPermissions)
+                                                }
+                                            },
+                                            modifier = Modifier.weight(1f),
+                                        ) {
+                                            Text(
+                                                if (fgServiceRunning || meshRunning) "Pause Relay" else "Resume Relay",
+                                                color = MainText,
+                                                fontSize = 11.sp,
+                                            )
+                                        }
+                                        OutlinedButton(
+                                            onClick = {
+                                                scope.launch {
+                                                    syncClient.bootstrapDeviceCryptoIdentity()
+                                                    feedbackBanner = true to "Refreshed device cryptographic keys."
+                                                }
+                                            },
+                                            modifier = Modifier.weight(1f),
+                                        ) {
+                                            Text("Refresh Keys", color = MainText, fontSize = 11.sp)
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -748,6 +989,224 @@ fun AegisAppScreen(
             }
         }
     }
+
+    // SOS Critical Emergency Confirmation Modal
+    if (showSosDialog) {
+        EmergencySubmissionDialog(
+            isSos = true,
+            initialLat = latitude,
+            initialLon = longitude,
+            gpsStatus = gpsStatus,
+            onDismiss = { showSosDialog = false },
+            onSubmit = { category, urgency, desc, lat, lon ->
+                showSosDialog = false
+                submitProtectedMessage(
+                    isSos = true,
+                    category = category,
+                    urgency = urgency,
+                    desc = desc,
+                    lat = lat,
+                    lon = lon,
+                )
+            },
+        )
+    }
+
+    // Ordinary Incident Report Modal
+    if (showReportDialog) {
+        EmergencySubmissionDialog(
+            isSos = false,
+            initialLat = latitude,
+            initialLon = longitude,
+            gpsStatus = gpsStatus,
+            onDismiss = { showReportDialog = false },
+            onSubmit = { category, urgency, desc, lat, lon ->
+                showReportDialog = false
+                submitProtectedMessage(
+                    isSos = false,
+                    category = category,
+                    urgency = urgency,
+                    desc = desc,
+                    lat = lat,
+                    lon = lon,
+                )
+            },
+        )
+    }
+
+    // Alert Cryptographic Verification Detail Dialog
+    selectedAlertForDetails?.let { detailAlert ->
+        val detailVerified = remember(detailAlert.alertId, detailAlert.signatureEcdsa, pinnedPublicKeySpki) {
+            detailAlert.cryptographicallyVerified &&
+                detailAlert.toAlertEnvelope().verifyCryptographicSignature(pinnedPublicKeySpki)
+        }
+        AlertDetailDialog(
+            alert = detailAlert,
+            verifiedNow = detailVerified,
+            pinnedPublicKeySpki = pinnedPublicKeySpki,
+            onDismiss = { selectedAlertForDetails = null },
+        )
+    }
+}
+
+@Composable
+private fun EmergencySubmissionDialog(
+    isSos: Boolean,
+    initialLat: Double?,
+    initialLon: Double?,
+    gpsStatus: String,
+    onDismiss: () -> Unit,
+    onSubmit: (category: String, urgency: String, description: String, lat: Double, lon: Double) -> Unit,
+) {
+    var category by remember { mutableStateOf(if (isSos) "MEDICAL" else "OTHER") }
+    var urgency by remember { mutableStateOf(if (isSos) "CRITICAL" else "MEDIUM") }
+    var description by remember { mutableStateOf("") }
+    var manualMode by remember { mutableStateOf(initialLat == null || initialLon == null) }
+    var latText by remember { mutableStateOf(initialLat?.toString() ?: "") }
+    var lonText by remember { mutableStateOf(initialLon?.toString() ?: "") }
+    var validationError by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = CardSurface,
+        title = {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    if (isSos) "Confirm Critical SOS" else "Report an Incident",
+                    color = if (isSos) EmergencyRed else MainText,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 17.sp,
+                )
+                Text(
+                    if (isSos) {
+                        "Submitted at CRITICAL emergency priority with end-to-end encryption."
+                    } else {
+                        "Submitted for standard triage assessment (not a critical SOS)."
+                    },
+                    color = SecondaryText,
+                    fontSize = 11.sp,
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text("Category", color = MainText, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    EMERGENCY_CATEGORIES.forEach { (code, label) ->
+                        val active = category == code
+                        OutlinedButton(
+                            onClick = { category = code },
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = if (active) {
+                                    (if (isSos) EmergencyRed else InfoBlue).copy(alpha = 0.12f)
+                                } else {
+                                    Color.Transparent
+                                },
+                                contentColor = if (active) (if (isSos) EmergencyRed else InfoBlue) else MainText,
+                            ),
+                            shape = RoundedCornerShape(8.dp),
+                        ) {
+                            Text(label, fontSize = 11.sp, fontWeight = if (active) FontWeight.Bold else FontWeight.Normal)
+                        }
+                    }
+                }
+
+                if (!isSos) {
+                    Text("Estimated Urgency", color = MainText, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        REPORT_URGENCIES.forEach { (code, label) ->
+                            val active = urgency == code
+                            OutlinedButton(
+                                onClick = { urgency = code },
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    containerColor = if (active) InfoBlue.copy(alpha = 0.12f) else Color.Transparent,
+                                    contentColor = if (active) InfoBlue else MainText,
+                                ),
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(8.dp),
+                            ) {
+                                Text(label, fontSize = 11.sp)
+                            }
+                        }
+                    }
+                }
+
+                OutlinedTextField(
+                    value = description,
+                    onValueChange = { description = it },
+                    label = { Text(if (isSos) "Brief emergency details (optional)" else "Describe the incident") },
+                    modifier = Modifier.fillMaxWidth(),
+                    maxLines = 3,
+                )
+
+                Text(gpsStatus, color = SecondaryText, fontSize = 11.sp)
+                if (manualMode) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = latText,
+                            onValueChange = { latText = it },
+                            label = { Text("Lat") },
+                            modifier = Modifier.weight(1f),
+                            singleLine = true,
+                        )
+                        OutlinedTextField(
+                            value = lonText,
+                            onValueChange = { lonText = it },
+                            label = { Text("Lon") },
+                            modifier = Modifier.weight(1f),
+                            singleLine = true,
+                        )
+                    }
+                } else {
+                    TextButton(onClick = { manualMode = true }) {
+                        Text("Enter coordinates manually", color = InfoBlue, fontSize = 11.sp)
+                    }
+                }
+
+                validationError?.let {
+                    Text(it, color = EmergencyRed, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val lat = if (manualMode) latText.trim().toDoubleOrNull() else initialLat
+                    val lon = if (manualMode) lonText.trim().toDoubleOrNull() else initialLon
+                    if (lat == null || lon == null || lat !in -90.0..90.0 || lon !in -180.0..180.0) {
+                        validationError = "Valid GPS or manual coordinates are required."
+                        manualMode = true
+                        return@Button
+                    }
+                    val finalDesc = description.trim().ifBlank {
+                        if (isSos) "Critical Emergency SOS ($category) requested." else ""
+                    }
+                    if (!isSos && finalDesc.length < 3) {
+                        validationError = "Please enter a brief description of the incident."
+                        return@Button
+                    }
+                    onSubmit(category, urgency, finalDesc, lat, lon)
+                },
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (isSos) EmergencyRed else MainText,
+                ),
+                shape = RoundedCornerShape(10.dp),
+            ) {
+                Text(if (isSos) "Send Critical SOS" else "Submit Report", color = Color.White, fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel", color = SecondaryText)
+            }
+        },
+    )
 }
 
 @Composable
@@ -767,111 +1226,111 @@ private fun NativeAuthScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(NavyBg)
+            .background(LightBg)
             .padding(24.dp),
         verticalArrangement = Arrangement.Center,
     ) {
-        Text("AEGIS", color = Color.White, fontSize = 28.sp, fontWeight = FontWeight.Black)
+        Text("AEGIS", color = MainText, fontSize = 30.sp, fontWeight = FontWeight.Black)
         Text(
             "When Networks Fail, We Don't.",
             color = EmergencyRed,
             fontSize = 13.sp,
             fontWeight = FontWeight.SemiBold,
         )
-        Spacer(Modifier.height(20.dp))
-        Text(
-            if (isRegister) "Create Citizen Account" else "Citizen Sign In",
-            color = Color.White,
-            fontSize = 18.sp,
-            fontWeight = FontWeight.Bold,
-        )
-        Spacer(Modifier.height(12.dp))
-
-        if (isRegister) {
-            OutlinedTextField(
-                value = fullName,
-                onValueChange = { fullName = it },
-                label = { Text("Full Name") },
-                modifier = Modifier.fillMaxWidth(),
-                singleLine = true,
-            )
-            Spacer(Modifier.height(8.dp))
-            OutlinedTextField(
-                value = email,
-                onValueChange = { email = it },
-                label = { Text("Email (Optional)") },
-                modifier = Modifier.fillMaxWidth(),
-                singleLine = true,
-            )
-            Spacer(Modifier.height(8.dp))
-        }
-
-        OutlinedTextField(
-            value = username,
-            onValueChange = { username = it },
-            label = { Text("Username") },
-            modifier = Modifier.fillMaxWidth(),
-            singleLine = true,
-        )
-        Spacer(Modifier.height(8.dp))
-        OutlinedTextField(
-            value = password,
-            onValueChange = { password = it },
-            label = { Text("Password") },
-            visualTransformation = PasswordVisualTransformation(),
-            modifier = Modifier.fillMaxWidth(),
-            singleLine = true,
-        )
-
-        error?.let {
-            Spacer(Modifier.height(10.dp))
-            Text(it, color = Color(0xFFF87171), fontSize = 12.sp)
-        }
-
-        Spacer(Modifier.height(16.dp))
-        Button(
-            onClick = {
-                error = null
-                loading = true
-                scope.launch {
-                    val res = if (isRegister) {
-                        syncClient.registerCitizen(username, password, fullName, email)
-                    } else {
-                        syncClient.login(username, password)
-                    }
-                    loading = false
-                    if (res.success && res.user != null) {
-                        onAuthenticated(res.user)
-                    } else {
-                        error = res.error ?: "Authentication failed."
-                    }
+        Spacer(Modifier.height(24.dp))
+        Card(
+            colors = CardDefaults.cardColors(containerColor = CardSurface),
+            shape = RoundedCornerShape(18.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .border(1.dp, SubtleBorder, RoundedCornerShape(18.dp)),
+        ) {
+            Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    if (isRegister) "Create Citizen Account" else "Citizen Sign In",
+                    color = MainText,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+                if (isRegister) {
+                    OutlinedTextField(
+                        value = fullName,
+                        onValueChange = { fullName = it },
+                        label = { Text("Full Name") },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                    )
+                    OutlinedTextField(
+                        value = email,
+                        onValueChange = { email = it },
+                        label = { Text("Email (Optional)") },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                    )
                 }
-            },
-            enabled = !loading && username.isNotBlank() && password.isNotBlank(),
-            colors = ButtonDefaults.buttonColors(containerColor = EmergencyRed),
-            modifier = Modifier.fillMaxWidth().height(48.dp),
-            shape = RoundedCornerShape(12.dp),
-        ) {
-            Text(
-                if (loading) "Authenticating..." else if (isRegister) "Create Account" else "Sign In",
-                fontWeight = FontWeight.Bold,
-                color = Color.White,
-            )
-        }
-
-        Spacer(Modifier.height(10.dp))
-        TextButton(
-            onClick = {
-                error = null
-                isRegister = !isRegister
-            },
-            modifier = Modifier.align(Alignment.CenterHorizontally),
-        ) {
-            Text(
-                if (isRegister) "Already have an account? Sign In" else "New citizen? Create Account",
-                color = AccentSky,
-                fontSize = 12.sp,
-            )
+                OutlinedTextField(
+                    value = username,
+                    onValueChange = { username = it },
+                    label = { Text("Username") },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                )
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { password = it },
+                    label = { Text("Password") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                )
+                error?.let {
+                    Text(it, color = EmergencyRed, fontSize = 12.sp)
+                }
+                Button(
+                    onClick = {
+                        error = null
+                        loading = true
+                        scope.launch {
+                            val res = if (isRegister) {
+                                syncClient.registerCitizen(username, password, fullName, email)
+                            } else {
+                                syncClient.login(username, password)
+                            }
+                            loading = false
+                            if (res.success && res.user != null) {
+                                onAuthenticated(res.user)
+                            } else {
+                                error = res.error ?: "Authentication failed."
+                            }
+                        }
+                    },
+                    enabled = !loading && username.isNotBlank() && password.isNotBlank(),
+                    colors = ButtonDefaults.buttonColors(containerColor = EmergencyRed),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp),
+                    shape = RoundedCornerShape(12.dp),
+                ) {
+                    Text(
+                        if (loading) "Authenticating..." else if (isRegister) "Create Account" else "Sign In",
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White,
+                    )
+                }
+                TextButton(
+                    onClick = {
+                        error = null
+                        isRegister = !isRegister
+                    },
+                    modifier = Modifier.align(Alignment.CenterHorizontally),
+                ) {
+                    Text(
+                        if (isRegister) "Already have an account? Sign In" else "New citizen? Create Account",
+                        color = InfoBlue,
+                        fontSize = 12.sp,
+                    )
+                }
+            }
         }
     }
 }
@@ -881,51 +1340,106 @@ private fun StatusPill(text: String, color: Color) {
     Box(
         modifier = Modifier
             .clip(RoundedCornerShape(50))
-            .background(color.copy(alpha = 0.18f))
-            .padding(horizontal = 9.dp, vertical = 4.dp)
+            .background(color.copy(alpha = 0.12f))
+            .padding(horizontal = 9.dp, vertical = 4.dp),
     ) {
         Text(text = text, color = color, fontSize = 10.sp, fontWeight = FontWeight.Bold)
     }
 }
 
 @Composable
-private fun CitizenReportCard(report: CitizenReportEntity, isOffline: Boolean) {
+private fun PendingSubmissionCard(item: OutboxMessageEntity) {
+    val label = when (item.deliveryStatus) {
+        DeliveryStatus.SAVED_LOCAL -> "Saved Locally"
+        DeliveryStatus.SEARCHING_FOR_PEERS -> "Searching Relay"
+        DeliveryStatus.PEER_RECEIVED, DeliveryStatus.ACK_RECEIVED -> "Peer Received"
+        DeliveryStatus.QUEUED_FOR_CLOUD, DeliveryStatus.RETRY_PENDING -> "Queued for Cloud"
+        DeliveryStatus.SYNCED_SERVER -> "Backend Accepted"
+        DeliveryStatus.DELIVERY_FAILED -> "Retry Needed"
+        DeliveryStatus.EXPIRED -> "Expired"
+        else -> item.deliveryStatus
+    }
     Card(
-        colors = CardDefaults.cardColors(containerColor = GlassSurface),
+        colors = CardDefaults.cardColors(containerColor = CardSurface),
         shape = RoundedCornerShape(14.dp),
-        modifier = Modifier.fillMaxWidth().border(1.dp, GlassBorder, RoundedCornerShape(14.dp)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, SubtleBorder, RoundedCornerShape(14.dp)),
     ) {
-        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    "${report.incidentType.replace("_", " ")} · ${report.incidentId.take(8)}",
-                    color = Color.White,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 12.sp,
-                )
-                StatusPill(text = report.serverStatus, color = statusColor(report.serverStatus))
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (item.isSos) {
+                        StatusPill(text = "SOS", color = EmergencyRed)
+                    }
+                    Text(
+                        item.incidentType.replace("_", " "),
+                        color = MainText,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp,
+                    )
+                }
+                StatusPill(text = label, color = statusColor(item.deliveryStatus))
             }
-            Text(report.description, color = Color(0xFFE2E8F0), fontSize = 11.sp)
+            Text(item.description, color = SecondaryText, fontSize = 12.sp, maxLines = 2)
             Text(
-                "GPS: ${"%.4f".format(report.latitude)}, ${"%.4f".format(report.longitude)} · Severity: ${report.severity}",
-                color = AccentMuted,
+                "${if (!item.encryptedEnvelopeJson.isNullOrBlank()) "E2E Encrypted · " else ""}${item.createdAtUtc.take(19)}",
+                color = SecondaryText,
                 fontSize = 10.sp,
+            )
+        }
+    }
+}
+
+@Composable
+private fun CitizenReportCard(report: CitizenReportEntity, isOffline: Boolean) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = CardSurface),
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, SubtleBorder, RoundedCornerShape(14.dp)),
+    ) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (report.isSos) {
+                        StatusPill(text = "CRITICAL SOS", color = EmergencyRed)
+                    }
+                    Text(
+                        report.incidentType.replace("_", " "),
+                        color = MainText,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp,
+                    )
+                }
+                StatusPill(text = report.serverStatus.replace("_", " "), color = statusColor(report.serverStatus))
+            }
+            Text(report.description, color = MainText, fontSize = 12.sp)
+            Text(
+                "Severity: ${report.severity} · GPS: ${"%.4f".format(report.latitude)}, ${"%.4f".format(report.longitude)}",
+                color = SecondaryText,
+                fontSize = 11.sp,
             )
             if (report.assignedTeamSummary.isNotBlank()) {
                 Text(
                     "Assigned Unit: ${report.assignedTeamSummary}",
-                    color = AccentSky,
-                    fontSize = 10.sp,
+                    color = InfoBlue,
+                    fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
                 )
             }
             Text(
-                "Submitted: ${report.createdAtUtc}" + if (isOffline) " (Cached offline)" else "",
-                color = AccentMuted,
+                "Backend Accepted · ${report.createdAtUtc.take(19)}" + if (isOffline) " (Cached)" else "",
+                color = SuccessGreen,
                 fontSize = 10.sp,
             )
         }
@@ -940,26 +1454,26 @@ private fun AlertDiagnosticCard(
     onClick: () -> Unit = {},
 ) {
     val isPeer = alert.sourceChannel == "NEARBY_PEER"
-    val sevColor = if (alert.severity == "EMERGENCY") Color(0xFFF87171) else AccentAmber
+    val sevColor = if (alert.severity == "EMERGENCY") EmergencyRed else WarningAmber
     Card(
-        colors = CardDefaults.cardColors(containerColor = GlassSurface),
+        colors = CardDefaults.cardColors(containerColor = CardSurface),
         shape = RoundedCornerShape(14.dp),
         modifier = Modifier
             .fillMaxWidth()
             .border(
                 if (highlighted) 2.dp else 1.dp,
-                if (highlighted) AccentSky else sevColor.copy(alpha = 0.45f),
+                if (highlighted) EmergencyRed else SubtleBorder,
                 RoundedCornerShape(14.dp),
             )
             .clickable(onClick = onClick),
     ) {
-        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(alert.title, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                Text(alert.title, color = MainText, fontWeight = FontWeight.Bold, fontSize = 14.sp, modifier = Modifier.weight(1f))
                 StatusPill(text = alert.severity, color = sevColor)
             }
             Row(
@@ -968,27 +1482,26 @@ private fun AlertDiagnosticCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 if (verifiedNow) {
-                    StatusPill(text = "ECDSA P-256 VERIFIED", color = AccentEmerald)
+                    StatusPill(text = "ECDSA P-256 VERIFIED", color = SuccessGreen)
                 } else {
-                    StatusPill(text = "UNVERIFIED", color = Color(0xFFF87171))
+                    StatusPill(text = "UNVERIFIED", color = EmergencyRed)
                 }
                 StatusPill(
-                    text = if (isPeer) "OFFLINE PEER" else "DIRECT SERVER",
-                    color = AccentSky,
+                    text = if (isPeer) "Offline Relay" else "Direct Server",
+                    color = InfoBlue,
                 )
             }
-            Text(alert.description, color = Color(0xFFE2E8F0), fontSize = 11.sp)
+            Text(alert.description, color = MainText, fontSize = 12.sp)
             Text(
-                "${formatClassificationLabel(alert.recordClassification)} · Area: ${alert.affectedArea.ifBlank { alert.regionCode }}",
-                color = AccentSky,
-                fontSize = 10.sp,
+                "${formatClassificationLabel(alert.recordClassification)} · ${alert.affectedArea.ifBlank { alert.regionCode }}",
+                color = SecondaryText,
+                fontSize = 11.sp,
             )
             Text(
-                "Hops: ${alert.hopCount}/${alert.ttlHops} · Peer ACKs: ${alert.peerAckCount} · Source: ${alert.sourceName}",
-                color = AccentMuted,
+                "Source: ${alert.sourceName} · Tap for authenticity details",
+                color = SecondaryText,
                 fontSize = 10.sp,
             )
-            Text("Expires: ${alert.effectiveUntilUtc} · Tap for verification details", color = AccentMuted, fontSize = 10.sp)
         }
     }
 }
@@ -1013,19 +1526,19 @@ private fun AlertDetailDialog(
     val isPeer = alert.sourceChannel == "NEARBY_PEER"
     AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = Color(0xFF0F172A),
+        containerColor = CardSurface,
         title = {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(alert.title, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                Text(alert.title, color = MainText, fontWeight = FontWeight.Bold, fontSize = 16.sp)
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     StatusPill(
                         text = alert.severity,
-                        color = if (alert.severity == "EMERGENCY") Color(0xFFF87171) else AccentAmber,
+                        color = if (alert.severity == "EMERGENCY") EmergencyRed else WarningAmber,
                     )
                     if (verifiedNow) {
-                        StatusPill(text = "ECDSA P-256 VERIFIED", color = AccentEmerald)
+                        StatusPill(text = "ECDSA P-256 VERIFIED", color = SuccessGreen)
                     } else {
-                        StatusPill(text = "UNVERIFIED SIGNATURE", color = Color(0xFFF87171))
+                        StatusPill(text = "UNVERIFIED SIGNATURE", color = EmergencyRed)
                     }
                 }
             }
@@ -1035,59 +1548,42 @@ private fun AlertDetailDialog(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text(alert.description, color = Color(0xFFE2E8F0), fontSize = 12.sp)
+                Text(alert.description, color = MainText, fontSize = 13.sp)
+                Text("Classification: ${formatClassificationLabel(alert.recordClassification)}", color = SecondaryText, fontSize = 11.sp)
+                Text("Affected Area: ${alert.affectedArea.ifBlank { alert.regionCode }}", color = SecondaryText, fontSize = 11.sp)
+                Text("Source: ${alert.sourceName}", color = SecondaryText, fontSize = 11.sp)
                 Text(
-                    "Classification: ${formatClassificationLabel(alert.recordClassification)}",
-                    color = AccentSky,
+                    "Channel: ${if (isPeer) "Offline Nearby Relay" else "Direct HTTPS Server"} · Expires: ${alert.effectiveUntilUtc}",
+                    color = SecondaryText,
                     fontSize = 11.sp,
                 )
-                Text(
-                    "Affected Area: ${alert.affectedArea.ifBlank { alert.regionCode }} (${alert.regionCode})",
-                    color = Color(0xFFCBD5E1),
-                    fontSize = 11.sp,
-                )
-                Text("Source: ${alert.sourceName}", color = Color(0xFFCBD5E1), fontSize = 11.sp)
-                Text(
-                    "Delivery Channel: ${if (isPeer) "Offline Nearby Connections Peer" else "Direct HTTPS Server"} · Hops: ${alert.hopCount}/${alert.ttlHops} · Peer ACKs: ${alert.peerAckCount}",
-                    color = AccentMuted,
-                    fontSize = 11.sp,
-                )
-                Text("Effective Until: ${alert.effectiveUntilUtc}", color = AccentMuted, fontSize = 11.sp)
 
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(10.dp))
                         .background(
-                            if (verifiedNow) AccentEmerald.copy(alpha = 0.12f) else Color(0x22F87171)
+                            if (verifiedNow) SuccessGreen.copy(alpha = 0.08f) else EmergencyRed.copy(alpha = 0.08f)
                         )
                         .border(
                             1.dp,
-                            if (verifiedNow) AccentEmerald.copy(alpha = 0.45f) else Color(0x66F87171),
+                            if (verifiedNow) SuccessGreen.copy(alpha = 0.35f) else EmergencyRed.copy(alpha = 0.35f),
                             RoundedCornerShape(10.dp),
                         )
                         .padding(10.dp),
                 ) {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(
-                            if (verifiedNow) "Cryptographic Authenticity: ECDSA P-256 VERIFIED" else "Cryptographic Authenticity: FAILED / UNVERIFIED",
-                            color = if (verifiedNow) AccentEmerald else Color(0xFFF87171),
+                            if (verifiedNow) "Cryptographic Authenticity: ECDSA P-256 VERIFIED" else "Cryptographic Authenticity: FAILED",
+                            color = if (verifiedNow) SuccessGreen else EmergencyRed,
                             fontWeight = FontWeight.Bold,
                             fontSize = 11.sp,
                         )
-                        Text(
-                            "Algorithm: SHA256withECDSA (NIST P-256)",
-                            color = Color(0xFFCBD5E1),
-                            fontSize = 10.sp,
-                        )
-                        Text(
-                            "Pinned Key SHA-256: ${spkiKeyFingerprintShort(pinnedPublicKeySpki)}",
-                            color = Color(0xFFCBD5E1),
-                            fontSize = 10.sp,
-                        )
+                        Text("Algorithm: SHA256withECDSA (NIST P-256)", color = MainText, fontSize = 10.sp)
+                        Text("Pinned Key SHA-256: ${spkiKeyFingerprintShort(pinnedPublicKeySpki)}", color = SecondaryText, fontSize = 10.sp)
                         Text(
                             "Signature: ${if (alert.signatureEcdsa.isBlank()) "MISSING" else "${alert.signatureEcdsa.take(28)}..."}",
-                            color = AccentMuted,
+                            color = SecondaryText,
                             fontSize = 10.sp,
                         )
                     }
@@ -1096,68 +1592,22 @@ private fun AlertDetailDialog(
         },
         confirmButton = {
             TextButton(onClick = onDismiss) {
-                Text("Close", color = AccentSky, fontWeight = FontWeight.Bold)
+                Text("Close", color = InfoBlue, fontWeight = FontWeight.Bold)
             }
         },
     )
 }
 
-@Composable
-private fun DiagnosticMessageCard(item: OutboxMessageEntity, currentDeviceId: String) {
-    val badgeColor = statusColor(item.deliveryStatus)
-    Card(
-        colors = CardDefaults.cardColors(containerColor = GlassSurface),
-        shape = RoundedCornerShape(14.dp),
-        modifier = Modifier
-            .fillMaxWidth()
-            .border(1.dp, GlassBorder, RoundedCornerShape(14.dp)),
-    ) {
-        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    "${item.incidentType} · ${item.messageId.take(12)}",
-                    color = Color.White,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 12.sp,
-                )
-                StatusPill(text = item.deliveryStatus, color = badgeColor)
-            }
-            Text(item.description, color = Color(0xFFCBD5E1), fontSize = 11.sp)
-            Text("Origin: ${item.originDeviceId} · Current: $currentDeviceId", color = AccentMuted, fontSize = 10.sp)
-            Text("Hops: ${item.hopCount}/${item.ttlHops} · Trace: ${item.hopTraceCsv}", color = AccentMuted, fontSize = 10.sp)
-            Text(
-                text = if (item.peerAckReceived) {
-                    "Peer ACK: RECEIVED (from ${item.peerAckFromDeviceId ?: "peer"})"
-                } else {
-                    "Peer ACK: PENDING"
-                },
-                color = if (item.peerAckReceived) AccentSky else AccentAmber,
-                fontSize = 10.sp,
-                fontWeight = FontWeight.SemiBold,
-            )
-            Text(
-                text = if (item.deliveryStatus == DeliveryStatus.SYNCED_SERVER) {
-                    "Server: ACCEPTED (incident ${item.linkedIncidentId?.take(8) ?: "confirmed"} @ ${item.serverAcceptedAtUtc ?: "confirmed"})"
-                } else {
-                    "Server: NOT ACCEPTED YET"
-                },
-                color = if (item.deliveryStatus == DeliveryStatus.SYNCED_SERVER) AccentEmerald else AccentMuted,
-                fontSize = 10.sp,
-                fontWeight = FontWeight.SemiBold,
-            )
-            Text(
-                "Retries: ${item.retryCount} · Last attempt: ${formatEpochTime(item.lastAttemptEpochMs)}" +
-                    if (item.nextRetryEpochMs != null) " · Next: ${formatEpochTime(item.nextRetryEpochMs)}" else "",
-                color = AccentMuted,
-                fontSize = 10.sp,
-            )
-            if (!item.lastError.isNullOrBlank()) {
-                Text("Note: ${item.lastError}", color = Color(0xFFFCA5A5), fontSize = 10.sp)
-            }
-        }
-    }
+private fun formatClassificationLabel(raw: String): String = when (raw.uppercase()) {
+    "OFFICIAL_WARNING" -> "Verified Official Government Alert"
+    "PREDICTED_RISK" -> "Forecast-Based Warning"
+    else -> "Internal AEGIS Alert"
+}
+
+private fun statusColor(status: String): Color = when (status) {
+    DeliveryStatus.SYNCED_SERVER, "RESOLVED", "VERIFIED" -> SuccessGreen
+    DeliveryStatus.PEER_RECEIVED, DeliveryStatus.ACK_RECEIVED, "IN_PROGRESS" -> InfoBlue
+    DeliveryStatus.QUEUED_FOR_CLOUD, DeliveryStatus.RETRY_PENDING, "DISPATCH_PENDING" -> WarningAmber
+    DeliveryStatus.DELIVERY_FAILED, DeliveryStatus.EXPIRED, "CRITICAL" -> EmergencyRed
+    else -> SecondaryText
 }

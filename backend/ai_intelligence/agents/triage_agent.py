@@ -32,12 +32,13 @@ class IncidentTriageAgent(BaseAgent):
         incident: Incident = context["incident"]
         reports = list(incident.reports.order_by("-reported_at")[:20])
 
-        # Reuse existing deterministic prioritization engine
+        # Reuse existing deterministic prioritization engine (preserving SOS floor)
         base_priority = calculate_incident_priority(
             incident_type=incident.incident_type,
             reported_urgency=incident.severity,
             report_count=incident.report_count,
             is_active=incident.is_active,
+            is_sos=incident.is_sos,
         )
 
         # Inspect citizen report text for deterministic vulnerability/hazard indicators
@@ -54,8 +55,13 @@ class IncidentTriageAgent(BaseAgent):
         adjusted_score = base_priority.score
         if incident.is_active:
             adjusted_score = min(100, base_priority.score + indicator_bonus)
+            if incident.is_sos:
+                adjusted_score = max(90, adjusted_score)
 
-        if adjusted_score >= 80:
+        if incident.is_sos and incident.is_active:
+            # Never silently downgrade an active SOS emergency below CRITICAL
+            suggested_urgency = Incident.Severity.CRITICAL
+        elif adjusted_score >= 80:
             suggested_urgency = Incident.Severity.CRITICAL
         elif adjusted_score >= 60:
             suggested_urgency = Incident.Severity.HIGH

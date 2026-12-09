@@ -5,6 +5,7 @@ from incidents.views import (
     IncidentStatusUpdateView,
     RecommendationApproveView,
     RecommendationListView,
+    RecommendationRejectView,
     TeamAssignmentCompleteView,
     TeamAssignmentListCreateView,
 )
@@ -26,6 +27,11 @@ urlpatterns = [
         "recommendations/<uuid:pk>/approve/",
         RecommendationApproveView.as_view(),
         name="recommendation-approve",
+    ),
+    path(
+        "recommendations/<uuid:pk>/reject/",
+        RecommendationRejectView.as_view(),
+        name="recommendation-reject",
     ),
     path(
         "assignments/",

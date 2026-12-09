@@ -9,6 +9,10 @@ from core.auth import (
     AuthLogoutView,
     AuthMeView,
     AuthRegisterCitizenView,
+    CryptoPublicKeysView,
+    DeviceIdentityListView,
+    DeviceIdentityRegisterView,
+    DeviceIdentityRevokeView,
     DevicePushTokenView,
     MobileTokenLoginView,
     MobileTokenLogoutView,
@@ -38,6 +42,11 @@ urlpatterns = [
     path("auth/mobile/register/", MobileTokenRegisterCitizenView.as_view(), name="auth-mobile-register"),
     path("auth/mobile/logout/", MobileTokenLogoutView.as_view(), name="auth-mobile-logout"),
     path("devices/push-token/", DevicePushTokenView.as_view(), name="device-push-token"),
+    # Device Cryptographic Identity & E2E Public Key Distribution
+    path("auth/devices/register/", DeviceIdentityRegisterView.as_view(), name="auth-devices-register"),
+    path("auth/devices/", DeviceIdentityListView.as_view(), name="auth-devices-list"),
+    path("auth/devices/<str:device_id>/revoke/", DeviceIdentityRevokeView.as_view(), name="auth-devices-revoke"),
+    path("crypto/keys/", CryptoPublicKeysView.as_view(), name="crypto-public-keys"),
     # Monitoring & Admin-Issued Signed Alerts (PREDICT pillar)
     path("monitoring/weather/", WeatherMonitoringView.as_view(), name="monitoring-weather"),
     path("monitoring/weather/refresh/", WeatherRefreshView.as_view(), name="monitoring-weather-refresh"),

@@ -48,6 +48,9 @@ data class OutboxMessageEntity(
     val lastAttemptEpochMs: Long? = null,
     val nextRetryEpochMs: Long? = null,
     val serverAcceptedAtUtc: String? = null,
+    val messageType: String = "SOS_REPORT",
+    val isSos: Boolean = true,
+    val encryptedEnvelopeJson: String? = null,
 )
 
 @Entity(tableName = "seen_messages")
@@ -95,6 +98,7 @@ data class CitizenReportEntity(
     val serverStatus: String,
     val source: String,
     val assignedTeamSummary: String = "",
+    val isSos: Boolean = false,
     val createdAtUtc: String,
     val syncedAtEpochMs: Long = System.currentTimeMillis(),
 )

@@ -229,6 +229,9 @@ export interface IncidentSummary {
   longitude: number;
   severity: Severity;
   priority_score: number;
+  is_sos?: boolean;
+  priority_decision_reason?: string;
+  recommended_team_categories?: string[];
   status: IncidentStatus;
   is_active: boolean;
   source: "ONLINE" | "OFFLINE";
@@ -342,12 +345,30 @@ export interface RescueRecommendationItem {
   created_at: string;
 }
 
+export interface IncidentE2ESecurityInfo {
+  protocol_version: string;
+  is_e2e_encrypted: boolean;
+  signature_verified: boolean;
+  original_device_id: string;
+  original_username: string | null;
+  relay_chain: Array<{
+    relay_device_id: string;
+    relay_username: string | null;
+    previous_hop: string;
+    hop_number: number;
+    received_at: string;
+    forwarded_at: string;
+    relay_signature_verified: boolean;
+  }>;
+}
+
 export interface IncidentDetail extends IncidentSummary {
   reports: IncidentReportItem[];
   status_history: IncidentStatusHistoryItem[];
   ai_analyses: AIAnalysisRecordItem[];
   recommendations: RescueRecommendationItem[];
   assignments?: TeamAssignmentItem[];
+  e2e_security?: IncidentE2ESecurityInfo | null;
   duplicate_clustered?: boolean;
   matched_distance_meters?: number | null;
   created_report_id?: string;

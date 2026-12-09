@@ -4,6 +4,8 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import com.aegis.emergency.BuildConfig
+import com.aegis.emergency.crypto.DeviceIdentityCrypto
+import com.aegis.emergency.crypto.E2EEncryptionEngine
 import com.aegis.emergency.data.auth.AuthenticatedCitizen
 import com.aegis.emergency.data.auth.SecureAuthStorage
 import com.aegis.emergency.data.local.AegisDatabase
@@ -34,6 +36,10 @@ object AegisPreferences {
     private const val PREFS_NAME = "aegis_device_prefs"
     private const val KEY_DEVICE_ID = "device_id"
     private const val KEY_ALERT_PUBKEY_SPKI = "alert_pubkey_spki_b64"
+    private const val KEY_RSA_PUBKEY_SPKI = "backend_rsa_pubkey_spki_b64"
+    private const val KEY_RSA_KEY_ID = "backend_rsa_key_id"
+    private const val KEY_AUTO_MESH = "auto_mesh_enabled"
+    private const val KEY_DEVICE_KEY_REG_USER = "device_key_registered_user"
 
     fun getOrCreateDeviceId(context: Context): String {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -46,6 +52,45 @@ object AegisPreferences {
 
     /** Permanent automatic backend URL configured via Android BuildConfig (no manual citizen setup). */
     fun getBackendUrl(): String = BuildConfig.API_BASE_URL.trimEnd('/')
+
+    fun getBackendRsaPublicKeySpki(context: Context): String {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getString(KEY_RSA_PUBKEY_SPKI, "")?.trim() ?: ""
+    }
+
+    fun getBackendRsaKeyId(context: Context): String {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getString(KEY_RSA_KEY_ID, "")?.trim() ?: ""
+    }
+
+    fun setVerifiedBackendRsaKey(context: Context, keyId: String, spkiB64: String) {
+        if (keyId.isBlank() || spkiB64.isBlank()) return
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit()
+            .putString(KEY_RSA_KEY_ID, keyId.trim())
+            .putString(KEY_RSA_PUBKEY_SPKI, spkiB64.trim())
+            .apply()
+    }
+
+    fun isAutoMeshEnabled(context: Context): Boolean {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_AUTO_MESH, true)
+    }
+
+    fun setAutoMeshEnabled(context: Context, enabled: Boolean) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putBoolean(KEY_AUTO_MESH, enabled).apply()
+    }
+
+    fun isDeviceKeyRegisteredForUser(context: Context, userId: Int): Boolean {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getInt(KEY_DEVICE_KEY_REG_USER, -1) == userId
+    }
+
+    fun markDeviceKeyRegistered(context: Context, userId: Int) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putInt(KEY_DEVICE_KEY_REG_USER, userId).apply()
+    }
 
     /**
      * Return the pinned backend ECDSA P-256 SPKI public key.
@@ -161,6 +206,179 @@ class BackendSyncClient(private val context: Context) {
                 AuthActionOutcome(false, error = "Unable to reach AEGIS server: ${e.message ?: "network error"}")
             }
         }
+
+    /**
+     * Register this phone's non-exportable AndroidKeyStore ECDSA P-256 public key with the
+     * backend under the authenticated user's session, and fetch & verify the backend's
+     * ECDSA-signed RSA-3072 encryption public key bundle.
+     */
+    suspend fun bootstrapDeviceCryptoIdentity(): Boolean = withContext(Dispatchers.IO) {
+        if (!hasActiveInternet()) return@withContext false
+        val user = authStorage.getUser() ?: return@withContext false
+        val deviceId = AegisPreferences.getOrCreateDeviceId(context)
+        var registered = AegisPreferences.isDeviceKeyRegisteredForUser(context, user.userId)
+        try {
+            val pubKeySpki = DeviceIdentityCrypto.getPublicKeySpkiBase64()
+            val body = JSONObject().apply {
+                put("device_id", deviceId)
+                put("public_key_spki_b64", pubKeySpki)
+                put("device_label", "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}".take(120))
+            }.toString()
+            val req = Request.Builder()
+                .url("${AegisPreferences.getBackendUrl()}/auth/devices/register/")
+                .withAuthHeader()
+                .post(body.toRequestBody(jsonMedia))
+                .build()
+            http.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    AegisPreferences.markDeviceKeyRegistered(context, user.userId)
+                    registered = true
+                }
+            }
+        } catch (_: Exception) {
+        }
+        val rsaOk = fetchAndVerifyBackendRsaKey()
+        registered && rsaOk
+    }
+
+    /**
+     * Fetch the backend's RSA-3072 encryption public key from /api/v1/crypto/keys/ and
+     * cryptographically verify its ECDSA P-256 signature against our BuildConfig-pinned
+     * backend signing key before trusting or caching it.
+     */
+    suspend fun fetchAndVerifyBackendRsaKey(): Boolean = withContext(Dispatchers.IO) {
+        if (!hasActiveInternet()) {
+            return@withContext AegisPreferences.getBackendRsaPublicKeySpki(context).isNotBlank()
+        }
+        val pinnedSigningKey = AegisPreferences.getAlertPublicKeySpki(context)
+        val req = Request.Builder()
+            .url("${AegisPreferences.getBackendUrl()}/crypto/keys/")
+            .get()
+            .build()
+        return@withContext try {
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use AegisPreferences.getBackendRsaPublicKeySpki(context).isNotBlank()
+                val json = JSONObject(resp.body?.string() ?: "{}")
+                val rsaKeyId = json.optString("rsa_key_id", "")
+                val rsaSpki = json.optString("rsa_public_key_spki_b64", "")
+                val bundleSig = json.optString("bundle_signature_ecdsa", "")
+                val verified = E2EEncryptionEngine.verifySignedRsaKeyBundle(
+                    rsaKeyId = rsaKeyId,
+                    rsaPublicKeySpkiB64 = rsaSpki,
+                    bundleSignatureEcdsaB64 = bundleSig,
+                    pinnedAlertPublicKeySpkiB64 = pinnedSigningKey,
+                )
+                if (verified) {
+                    AegisPreferences.setVerifiedBackendRsaKey(context, rsaKeyId, rsaSpki)
+                    true
+                } else {
+                    false
+                }
+            }
+        } catch (_: Exception) {
+            AegisPreferences.getBackendRsaPublicKeySpki(context).isNotBlank()
+        }
+    }
+
+    /**
+     * Create an end-to-end RSA-3072 + AES-256-GCM encrypted and ECDSA P-256 signed envelope
+     * (AEGIS-E2E-2.0) when verified backend RSA public key is cached; gracefully falls back to
+     * AEGIS-DTN-1.0 only if the device has never synced keys while online yet.
+     */
+    fun createProtectedCitizenEnvelope(
+        user: AuthenticatedCitizen,
+        incidentType: String,
+        description: String,
+        latitude: Double,
+        longitude: Double,
+        isSos: Boolean,
+        reportedUrgency: String = if (isSos) "CRITICAL" else "MEDIUM",
+    ): AegisEnvelope {
+        val deviceId = AegisPreferences.getOrCreateDeviceId(context)
+        val messageType = if (isSos) "SOS_REPORT" else "INCIDENT_REPORT"
+        val priority = if (isSos) "CRITICAL" else reportedUrgency
+        val messageId = UUID.randomUUID().toString()
+        val incidentId = UUID.randomUUID().toString()
+        val now = Instant.now()
+        val createdAtUtc = now.toString()
+        val expiresAtUtc = now.plusSeconds(72L * 3600L).toString()
+
+        val rsaPub = AegisPreferences.getBackendRsaPublicKeySpki(context)
+        val rsaKeyId = AegisPreferences.getBackendRsaKeyId(context)
+
+        val encryptedJson: String? = if (rsaPub.isNotBlank() && rsaKeyId.isNotBlank() && user.userId > 0) {
+            try {
+                val plaintextObj = JSONObject().apply {
+                    put("incident_type", incidentType)
+                    put("description", description)
+                    put("latitude", latitude)
+                    put("longitude", longitude)
+                    put("reported_urgency", priority)
+                    put("reported_at", createdAtUtc)
+                    put("is_sos", isSos)
+                }.toString()
+
+                val hybrid = E2EEncryptionEngine.encryptHybrid(
+                    plaintextJson = plaintextObj,
+                    messageId = messageId,
+                    originalDeviceId = deviceId,
+                    backendRsaPublicKeySpkiB64 = rsaPub,
+                )
+
+                val canonical = E2EEncryptionEngine.buildCanonicalCitizenEnvelope(
+                    protocolVersion = E2EEncryptionEngine.E2E_PROTOCOL_VERSION,
+                    messageId = messageId,
+                    originalUserId = user.userId,
+                    originalDeviceId = deviceId,
+                    incidentId = incidentId,
+                    messageType = messageType,
+                    incidentCategory = incidentType,
+                    originalPayloadHashHex = hybrid.originalPayloadHashHex,
+                    createdAtUtc = createdAtUtc,
+                    expiresAtUtc = expiresAtUtc,
+                )
+                val senderSig = DeviceIdentityCrypto.signCanonical(canonical)
+
+                JSONObject().apply {
+                    put("protocol_version", E2EEncryptionEngine.E2E_PROTOCOL_VERSION)
+                    put("message_id", messageId)
+                    put("original_user_id", user.userId)
+                    put("original_device_id", deviceId)
+                    put("incident_id", incidentId)
+                    put("message_type", messageType)
+                    put("incident_category", incidentType)
+                    put("original_payload_hash", hybrid.originalPayloadHashHex)
+                    put("created_at", createdAtUtc)
+                    put("expires_at", expiresAtUtc)
+                    put("rsa_key_id", rsaKeyId)
+                    put("wrapped_aes_key_rsa_oaep", hybrid.wrappedAesKeyRsaOaepB64)
+                    put("aes_iv_b64", hybrid.aesIvB64)
+                    put("encrypted_payload_b64", hybrid.encryptedPayloadB64)
+                    put("sender_signature_ecdsa", senderSig)
+                    put("relay_hops", JSONArray())
+                }.toString()
+            } catch (_: Exception) {
+                null
+            }
+        } else {
+            null
+        }
+
+        return AegisEnvelope.createNewSos(
+            originDeviceId = deviceId,
+            incidentType = incidentType,
+            description = description,
+            latitude = latitude,
+            longitude = longitude,
+            priority = priority,
+            messageType = messageType,
+            isSos = isSos,
+            encryptedEnvelopeJson = encryptedJson,
+            messageId = messageId,
+            createdAtUtc = createdAtUtc,
+            expiresAtUtc = expiresAtUtc,
+        )
+    }
 
     suspend fun registerCitizen(
         username: String,
@@ -323,6 +541,7 @@ class BackendSyncClient(private val context: Context) {
                                 serverStatus = obj.optString("status", "REPORTED"),
                                 source = obj.optString("source", "ONLINE"),
                                 assignedTeamSummary = teamSummary,
+                                isSos = obj.optBoolean("is_sos", false),
                                 createdAtUtc = obj.optString("created_at", ""),
                                 syncedAtEpochMs = nowMs,
                             )
@@ -704,6 +923,7 @@ class BackendSyncClient(private val context: Context) {
 fun OutboxMessageEntity.toEnvelope(): AegisEnvelope = AegisEnvelope(
     messageId = messageId,
     originDeviceId = originDeviceId,
+    messageType = messageType,
     priority = priority,
     createdAtUtc = createdAtUtc,
     expiresAtUtc = expiresAtUtc,
@@ -714,6 +934,8 @@ fun OutboxMessageEntity.toEnvelope(): AegisEnvelope = AegisEnvelope(
     description = description,
     latitude = latitude,
     longitude = longitude,
+    isSos = isSos,
+    encryptedEnvelopeJson = encryptedEnvelopeJson,
 )
 
 fun AegisEnvelope.toOutboxEntity(status: String): OutboxMessageEntity = OutboxMessageEntity(
@@ -730,6 +952,9 @@ fun AegisEnvelope.toOutboxEntity(status: String): OutboxMessageEntity = OutboxMe
     createdAtUtc = createdAtUtc,
     expiresAtUtc = expiresAtUtc,
     deliveryStatus = status,
+    messageType = messageType,
+    isSos = isSos,
+    encryptedEnvelopeJson = encryptedEnvelopeJson,
 )
 
 fun AlertEntity.toAlertEnvelope(): AegisAlertEnvelope = AegisAlertEnvelope(

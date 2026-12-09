@@ -1,5 +1,6 @@
 package com.aegis.emergency
 
+import com.aegis.emergency.crypto.E2EEncryptionEngine
 import com.aegis.emergency.data.local.DeliveryStatus
 import com.aegis.emergency.data.sync.BackendSyncClient
 import com.aegis.emergency.notifications.AlertNotificationHelper
@@ -16,9 +17,16 @@ import java.nio.charset.StandardCharsets
 import java.security.KeyPairGenerator
 import java.security.Signature
 import java.security.spec.ECGenParameterSpec
+import java.security.spec.MGF1ParameterSpec
 import java.time.Instant
 import java.time.temporal.ChronoUnit
 import java.util.Base64
+import javax.crypto.AEADBadTagException
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.OAEPParameterSpec
+import javax.crypto.spec.PSource
+import javax.crypto.spec.SecretKeySpec
 
 class RetryPolicyTest {
 
@@ -148,5 +156,68 @@ class RetryPolicyTest {
         assertFalse(AlertNotificationHelper.shouldNotify("alert-notif-1", alreadyStoredInRoom = false, isExpired = false))
         assertFalse(AlertNotificationHelper.shouldNotify("alert-notif-2", alreadyStoredInRoom = true, isExpired = false))
         assertFalse(AlertNotificationHelper.shouldNotify("alert-notif-3", alreadyStoredInRoom = false, isExpired = true))
+    }
+
+    @Test
+    fun e2eHybridEncryption_roundTripsRsaOaepAesGcmAndRejectsTamperedCiphertext() {
+        val rsaKpg = KeyPairGenerator.getInstance("RSA").apply { initialize(3072) }
+        val rsaKp = rsaKpg.generateKeyPair()
+        val rsaPubB64 = Base64.getEncoder().encodeToString(rsaKp.public.encoded)
+
+        val msgId = "11111111-2222-3333-4444-555555555555"
+        val deviceId = "android-ukasha-001"
+        val plaintext = """{"incident_type":"MEDICAL","description":"Trapped on 2nd floor","latitude":33.68,"longitude":73.04}"""
+
+        val encrypted = E2EEncryptionEngine.encryptHybrid(
+            plaintextJson = plaintext,
+            messageId = msgId,
+            originalDeviceId = deviceId,
+            backendRsaPublicKeySpkiB64 = rsaPubB64,
+        )
+
+        assertFalse(encrypted.encryptedPayloadB64.contains("Trapped"))
+
+        val oaepParams = OAEPParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA256, PSource.PSpecified.DEFAULT)
+        val rsaDecrypt = Cipher.getInstance("RSA/ECB/OAEPPadding").apply {
+            init(Cipher.DECRYPT_MODE, rsaKp.private, oaepParams)
+        }
+        val aesKey = rsaDecrypt.doFinal(Base64.getDecoder().decode(encrypted.wrappedAesKeyRsaOaepB64))
+        assertEquals(32, aesKey.size)
+
+        val iv = Base64.getDecoder().decode(encrypted.aesIvB64)
+        val ct = Base64.getDecoder().decode(encrypted.encryptedPayloadB64)
+        val aad = "${msgId.lowercase()}|$deviceId".toByteArray(StandardCharsets.UTF_8)
+        val aesDecrypt = Cipher.getInstance("AES/GCM/NoPadding").apply {
+            init(Cipher.DECRYPT_MODE, SecretKeySpec(aesKey, "AES"), GCMParameterSpec(128, iv))
+            updateAAD(aad)
+        }
+        val recovered = String(aesDecrypt.doFinal(ct), StandardCharsets.UTF_8)
+        assertEquals(plaintext, recovered)
+        assertEquals(E2EEncryptionEngine.sha256Hex(recovered.toByteArray(StandardCharsets.UTF_8)), encrypted.originalPayloadHashHex)
+
+        val tamperedCt = ct.copyOf().also { it[0] = (it[0].toInt() xor 0xFF).toByte() }
+        var tagFailed = false
+        try {
+            val badCipher = Cipher.getInstance("AES/GCM/NoPadding").apply {
+                init(Cipher.DECRYPT_MODE, SecretKeySpec(aesKey, "AES"), GCMParameterSpec(128, iv))
+                updateAAD(aad)
+            }
+            badCipher.doFinal(tamperedCt)
+        } catch (_: AEADBadTagException) {
+            tagFailed = true
+        }
+        assertTrue(tagFailed)
+
+        val ecKpg = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }
+        val ecKp = ecKpg.generateKeyPair()
+        val ecPubB64 = Base64.getEncoder().encodeToString(ecKp.public.encoded)
+        val canonicalBundle = "AEGIS-RSA-KEY-BUNDLE-V1|rsa3072-abc|$rsaPubB64"
+        val bundleSig = Signature.getInstance("SHA256withECDSA").run {
+            initSign(ecKp.private)
+            update(canonicalBundle.toByteArray(StandardCharsets.UTF_8))
+            Base64.getEncoder().encodeToString(sign())
+        }
+        assertTrue(E2EEncryptionEngine.verifySignedRsaKeyBundle("rsa3072-abc", rsaPubB64, bundleSig, ecPubB64))
+        assertFalse(E2EEncryptionEngine.verifySignedRsaKeyBundle("rsa3072-tampered", rsaPubB64, bundleSig, ecPubB64))
     }
 }

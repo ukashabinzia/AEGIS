@@ -308,3 +308,38 @@ class AdminAuditLog(models.Model):
     class Meta:
         ordering = ["-created_at"]
         indexes = [models.Index(fields=["action", "-created_at"])]
+
+
+class RegisteredDevice(models.Model):
+    """Device-bound ECDSA P-256 public signing key registered to an authenticated AEGIS user.
+
+    The private key never leaves the citizen's Android Keystore. The backend uses this
+    registry to cryptographically verify original sender identity across multi-hop P2P relays.
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    device_id = models.CharField(max_length=128, unique=True, db_index=True)
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="registered_devices",
+    )
+    public_key_spki_b64 = models.TextField()
+    key_fingerprint = models.CharField(max_length=64, db_index=True)
+    device_label = models.CharField(max_length=120, blank=True, default="")
+    is_active = models.BooleanField(default=True, db_index=True)
+    revoked_at = models.DateTimeField(null=True, blank=True)
+    revocation_reason = models.CharField(max_length=200, blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-updated_at"]
+        indexes = [
+            models.Index(fields=["user", "is_active"]),
+            models.Index(fields=["device_id", "is_active"]),
+        ]
+
+    def __str__(self) -> str:
+        state = "ACTIVE" if self.is_active else "REVOKED"
+        return f"{self.device_id} ({self.user.username}) [{state}]"

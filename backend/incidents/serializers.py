@@ -7,6 +7,7 @@ from incidents.models import (
     RescueRecommendation,
     TeamAssignment,
 )
+from responders.services import INCIDENT_TO_TEAM_TYPES
 
 
 class IncidentReportSerializer(serializers.ModelSerializer):
@@ -140,6 +141,7 @@ class IncidentListSerializer(serializers.ModelSerializer):
         source="created_by.username", read_only=True, default=""
     )
     created_by_id = serializers.IntegerField(read_only=True, default=None)
+    recommended_team_categories = serializers.SerializerMethodField()
 
     class Meta:
         model = Incident
@@ -151,6 +153,9 @@ class IncidentListSerializer(serializers.ModelSerializer):
             "longitude",
             "severity",
             "priority_score",
+            "is_sos",
+            "priority_decision_reason",
+            "recommended_team_categories",
             "status",
             "is_active",
             "source",
@@ -166,6 +171,9 @@ class IncidentListSerializer(serializers.ModelSerializer):
             "updated_at",
         ]
         read_only_fields = fields
+
+    def get_recommended_team_categories(self, obj) -> list[str]:
+        return sorted(INCIDENT_TO_TEAM_TYPES.get(obj.incident_type, set()))
 
     def get_citizen_name(self, obj) -> str:
         if obj.created_by:
@@ -195,6 +203,7 @@ class IncidentDetailSerializer(IncidentListSerializer):
     ai_analyses = AIAnalysisRecordSerializer(many=True, read_only=True)
     recommendations = RescueRecommendationSerializer(many=True, read_only=True)
     assignments = TeamAssignmentSerializer(many=True, read_only=True)
+    e2e_security = serializers.SerializerMethodField()
 
     class Meta(IncidentListSerializer.Meta):
         fields = IncidentListSerializer.Meta.fields + [
@@ -203,7 +212,21 @@ class IncidentDetailSerializer(IncidentListSerializer):
             "ai_analyses",
             "recommendations",
             "assignments",
+            "e2e_security",
         ]
+
+    def get_e2e_security(self, obj):
+        sync_rec = obj.sync_records.order_by("-received_at").first()
+        if sync_rec is None:
+            return None
+        return {
+            "protocol_version": sync_rec.protocol_version,
+            "is_e2e_encrypted": sync_rec.is_e2e_encrypted,
+            "signature_verified": sync_rec.signature_verified,
+            "original_device_id": sync_rec.original_device_id or sync_rec.sender_device_id,
+            "original_username": sync_rec.original_user.username if sync_rec.original_user else None,
+            "relay_chain": sync_rec.relay_chain or [],
+        }
 
 
 class IncidentCreateSerializer(serializers.Serializer):
@@ -226,6 +249,9 @@ class IncidentCreateSerializer(serializers.Serializer):
 
 class IncidentStatusUpdateSerializer(serializers.Serializer):
     status = serializers.ChoiceField(choices=Incident.Status.choices)
+    severity = serializers.ChoiceField(
+        choices=Incident.Severity.choices, required=False, allow_null=True
+    )
     reason = serializers.CharField(
         max_length=1000, required=False, allow_blank=True, default=""
     )

@@ -34,7 +34,8 @@ INACTIVE_SCORE_MULTIPLIER = 0.25
 class PriorityResult:
     severity: str
     score: int
-    breakdown: dict[str, int | bool]
+    breakdown: dict[str, int | bool | str]
+    decision_reason: str = ""
 
 
 def calculate_incident_priority(
@@ -42,8 +43,15 @@ def calculate_incident_priority(
     reported_urgency: str = Incident.Severity.MEDIUM,
     report_count: int = 1,
     is_active: bool = True,
+    is_sos: bool = False,
 ) -> PriorityResult:
-    """Compute a transparent deterministic severity level and numerical score (0..100)."""
+    """Compute a transparent deterministic severity level and numerical score (0..100).
+
+    SOS Policy (authoritative backend rule):
+    - An active SOS emergency ALWAYS receives CRITICAL severity and a minimum priority
+      score of 90, regardless of generic medium defaults or incident category.
+    - Ordinary incident reports (is_sos=False) are scored cleanly by type, urgency, and corroboration.
+    """
     base_weight = INCIDENT_TYPE_BASE_WEIGHTS.get(incident_type, 20)
     urgency_weight = URGENCY_WEIGHTS.get(reported_urgency, 15)
     extra_reports = max(0, int(report_count) - 1)
@@ -52,19 +60,31 @@ def calculate_incident_priority(
     )
 
     raw_score = base_weight + urgency_weight + corroboration_bonus
+    if is_sos and is_active:
+        raw_score = max(90, raw_score)
     if not is_active:
         raw_score = int(round(raw_score * INACTIVE_SCORE_MULTIPLIER))
 
     final_score = max(0, min(100, raw_score))
 
-    if final_score >= 80:
+    if is_sos and is_active:
         severity = Incident.Severity.CRITICAL
+        reason = (
+            f"SOS Emergency Floor applied: active SOS ({incident_type}) enforced as CRITICAL "
+            f"(score {final_score}/100)."
+        )
+    elif final_score >= 80:
+        severity = Incident.Severity.CRITICAL
+        reason = f"Rule-based classification: CRITICAL (score {final_score}/100)."
     elif final_score >= 60:
         severity = Incident.Severity.HIGH
+        reason = f"Rule-based classification: HIGH (score {final_score}/100)."
     elif final_score >= 35:
         severity = Incident.Severity.MEDIUM
+        reason = f"Rule-based classification: MEDIUM (score {final_score}/100)."
     else:
         severity = Incident.Severity.LOW
+        reason = f"Rule-based classification: LOW (score {final_score}/100)."
 
     return PriorityResult(
         severity=severity,
@@ -74,5 +94,7 @@ def calculate_incident_priority(
             "urgency_weight": urgency_weight,
             "corroboration_bonus": corroboration_bonus,
             "is_active": is_active,
+            "is_sos": is_sos,
         },
+        decision_reason=reason,
     )

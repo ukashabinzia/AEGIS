@@ -3,6 +3,7 @@
 from django.contrib.auth import authenticate, login, logout
 from django.contrib.auth.models import Group, User
 from django.middleware.csrf import get_token
+from django.utils import timezone
 from django.utils.decorators import method_decorator
 from django.views.decorators.cache import never_cache
 from django.views.decorators.csrf import ensure_csrf_cookie
@@ -11,7 +12,14 @@ from rest_framework.authtoken.models import Token
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from core.models import DevicePushToken
+from core.alert_crypto import get_public_key_spki_b64
+from core.e2e_crypto import (
+    BackendCryptoConfigError,
+    build_signed_rsa_key_bundle,
+    compute_key_fingerprint,
+    validate_ecdsa_p256_public_key_spki,
+)
+from core.models import DevicePushToken, RegisteredDevice
 
 ADMIN_GROUP = "ADMIN"
 CITIZEN_GROUP = "CITIZEN"
@@ -341,5 +349,143 @@ class DevicePushTokenView(APIView):
         )
         return Response(
             {"id": str(obj.id), "device_id": obj.device_id, "status": "REGISTERED"},
+            status=status.HTTP_200_OK,
+        )
+
+
+class DeviceIdentityRegisterView(APIView):
+    """POST /api/v1/auth/devices/register/ — bind a device's Android Keystore ECDSA P-256 public key
+    to the authenticated user account. Never trusts client-supplied user_id."""
+
+    permission_classes = [IsAegisAuthenticated]
+
+    def post(self, request):
+        device_id = str(request.data.get("device_id", "")).strip()
+        pub_key = str(request.data.get("public_key_spki_b64", "")).strip()
+        device_label = str(request.data.get("device_label", "")).strip()[:120]
+
+        if not device_id or len(device_id) < 4 or len(device_id) > 128:
+            return Response(
+                {"detail": "device_id must be between 4 and 128 characters."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if not validate_ecdsa_p256_public_key_spki(pub_key):
+            return Response(
+                {"detail": "public_key_spki_b64 must be a valid Base64 X.509 SPKI ECDSA P-256 public key."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        existing = RegisteredDevice.objects.filter(device_id=device_id).first()
+        if existing is not None and existing.user_id != request.user.id:
+            return Response(
+                {"detail": "This device_id is already registered to another account."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        fp = compute_key_fingerprint(pub_key)
+        device, created = RegisteredDevice.objects.update_or_create(
+            device_id=device_id,
+            defaults={
+                "user": request.user,
+                "public_key_spki_b64": pub_key,
+                "key_fingerprint": fp,
+                "device_label": device_label,
+                "is_active": True,
+                "revoked_at": None,
+                "revocation_reason": "",
+            },
+        )
+        return Response(
+            {
+                "id": str(device.id),
+                "device_id": device.device_id,
+                "user_id": device.user_id,
+                "username": request.user.username,
+                "key_fingerprint": device.key_fingerprint,
+                "is_active": device.is_active,
+                "created": created,
+            },
+            status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
+        )
+
+
+class DeviceIdentityListView(APIView):
+    """GET /api/v1/auth/devices/ — list registered signing devices for the authenticated user."""
+
+    permission_classes = [IsAegisAuthenticated]
+
+    def get(self, request):
+        devices = RegisteredDevice.objects.filter(user=request.user).order_by("-updated_at")
+        return Response(
+            {
+                "count": devices.count(),
+                "results": [
+                    {
+                        "id": str(d.id),
+                        "device_id": d.device_id,
+                        "device_label": d.device_label,
+                        "key_fingerprint": d.key_fingerprint,
+                        "is_active": d.is_active,
+                        "revoked_at": d.revoked_at.isoformat() if d.revoked_at else None,
+                        "revocation_reason": d.revocation_reason,
+                        "created_at": d.created_at.isoformat(),
+                    }
+                    for d in devices
+                ],
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class DeviceIdentityRevokeView(APIView):
+    """POST /api/v1/auth/devices/<device_id>/revoke/ — revoke a device signing key."""
+
+    permission_classes = [IsAegisAuthenticated]
+
+    def post(self, request, device_id: str):
+        device = RegisteredDevice.objects.filter(device_id=device_id).first()
+        if device is None:
+            return Response({"detail": "Registered device not found."}, status=status.HTTP_404_NOT_FOUND)
+        if device.user_id != request.user.id and get_user_role(request.user) != ADMIN_GROUP:
+            return Response(
+                {"detail": "You are not authorized to revoke this device."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        reason = str(request.data.get("reason", "")).strip()[:200] or "Revoked by account holder"
+        device.is_active = False
+        device.revoked_at = timezone.now()
+        device.revocation_reason = reason
+        device.save(update_fields=["is_active", "revoked_at", "revocation_reason", "updated_at"])
+        return Response(
+            {
+                "device_id": device.device_id,
+                "is_active": False,
+                "revoked_at": device.revoked_at.isoformat(),
+                "revocation_reason": device.revocation_reason,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class CryptoPublicKeysView(APIView):
+    """GET /api/v1/crypto/keys/ — distributes backend ECDSA alert verification key and
+    ECDSA-signed RSA-3072 encryption public key bundle (never exposes private keys)."""
+
+    @method_decorator(never_cache)
+    def get(self, request):
+        try:
+            bundle = build_signed_rsa_key_bundle()
+        except BackendCryptoConfigError as exc:
+            return Response(
+                {"detail": str(exc)},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        return Response(
+            {
+                "alert_signing_algorithm": "SHA256withECDSA",
+                "alert_signing_curve": "P-256",
+                "alert_public_key_spki_b64": get_public_key_spki_b64(),
+                **bundle,
+            },
             status=status.HTTP_200_OK,
         )

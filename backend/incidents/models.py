@@ -73,14 +73,17 @@ class Incident(models.Model):
         related_name="reported_incidents",
     )
     report_count = models.PositiveIntegerField(default=1, validators=[MinValueValidator(1)])
+    is_sos = models.BooleanField(default=False, db_index=True)
+    priority_decision_reason = models.TextField(blank=True, default="")
     is_demo_data = models.BooleanField(default=False)
     created_at = models.DateTimeField(auto_now_add=True, db_index=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
-        ordering = ["-priority_score", "-created_at"]
+        ordering = ["-is_sos", "-priority_score", "-created_at"]
         indexes = [
             models.Index(fields=["status", "-priority_score"]),
+            models.Index(fields=["is_sos", "status", "-priority_score"]),
             models.Index(fields=["incident_type", "status"]),
             models.Index(fields=["latitude", "longitude"]),
         ]
