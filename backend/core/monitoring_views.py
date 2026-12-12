@@ -1,6 +1,7 @@
 """Monitoring (Open-Meteo weather, Admin-Issued Signed Alerts, Receipts) & Network Telemetry views."""
 
 from datetime import timedelta
+import logging
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import serializers, status
@@ -16,12 +17,17 @@ from core.models import (
 )
 from core.weather_service import (
     OPEN_METEO_ATTRIBUTION,
-    refresh_open_meteo_observation,
+    STALE_CACHE_MINUTES,
+    fetch_weather_with_fallback,
 )
+
+weather_logger = logging.getLogger("core.weather")
 
 
 class WeatherObservationSerializer(serializers.ModelSerializer):
     classification = serializers.SerializerMethodField()
+    observation_age_minutes = serializers.SerializerMethodField()
+    field_availability = serializers.SerializerMethodField()
 
     class Meta:
         model = WeatherObservation
@@ -32,10 +38,12 @@ class WeatherObservationSerializer(serializers.ModelSerializer):
             "latitude",
             "longitude",
             "observed_at",
+            "observation_age_minutes",
             "rainfall_mm_1h",
             "rainfall_mm_24h",
             "wind_speed_kmh",
             "temperature_c",
+            "field_availability",
             "deterministic_flood_risk_score",
             "deterministic_risk_level",
             "classification",
@@ -45,6 +53,22 @@ class WeatherObservationSerializer(serializers.ModelSerializer):
 
     def get_classification(self, obj) -> str:
         return "FORECAST_RISK"
+
+    def get_observation_age_minutes(self, obj) -> int:
+        delta = timezone.now() - obj.observed_at
+        return max(0, int(delta.total_seconds() // 60))
+
+    def get_field_availability(self, obj) -> dict:
+        raw = obj.raw_payload if isinstance(obj.raw_payload, dict) else {}
+        avail = raw.get("field_availability")
+        if isinstance(avail, dict):
+            return avail
+        return {
+            "rainfall_1h": True,
+            "rainfall_24h": True,
+            "wind_speed_kmh": True,
+            "temperature_c": obj.temperature_c is not None,
+        }
 
 
 class AlertDeliveryReceiptSerializer(serializers.ModelSerializer):
@@ -143,38 +167,51 @@ class NetworkTelemetrySerializer(serializers.ModelSerializer):
 
 
 class WeatherMonitoringView(APIView):
-    """GET /api/v1/monitoring/weather/ — returns cached or freshly fetched Open-Meteo observations."""
+    """GET /api/v1/monitoring/weather/ — Open-Meteo primary -> MET Norway fallback -> safe cache."""
 
     def get(self, request):
-        provider_status = "CACHED"
-        degraded_message = ""
-        latest = WeatherObservation.objects.order_by("-fetched_at").first()
-        is_stale = (
-            latest is None
-            or (timezone.now() - latest.fetched_at) >= timedelta(minutes=30)
-        )
-        if is_stale and request.query_params.get("skip_auto_refresh") != "1":
-            try:
-                _, mode = refresh_open_meteo_observation()
-                provider_status = "LIVE" if mode == "fetched_live" else "CACHED"
-            except Exception:
-                provider_status = "DEGRADED_CACHED" if latest is not None else "UNAVAILABLE"
-                degraded_message = (
-                    "Weather provider (Open-Meteo) is temporarily unreachable. "
-                    + (
-                        "Showing last cached observation."
-                        if latest is not None
-                        else "No weather data is currently available."
-                    )
-                )
+        if request.query_params.get("skip_auto_refresh") == "1":
+            obs = list(WeatherObservation.objects.order_by("-observed_at")[:12])
+            latest = obs[0] if obs else None
+            provider_status = "CACHED" if latest is not None else "UNAVAILABLE"
+            age_min = (
+                max(0, int((timezone.now() - latest.observed_at).total_seconds() // 60))
+                if latest is not None
+                else None
+            )
+            return Response(
+                {
+                    "attribution": latest.source_provider if latest else OPEN_METEO_ATTRIBUTION,
+                    "classification": "FORECAST_RISK",
+                    "provider_status": provider_status,
+                    "provider_error": "",
+                    "degraded_message": "" if latest else "No weather observations stored yet.",
+                    "observation_age_minutes": age_min,
+                    "count": len(obs),
+                    "results": WeatherObservationSerializer(obs, many=True).data,
+                },
+                status=status.HTTP_200_OK,
+            )
 
-        obs = WeatherObservation.objects.order_by("-observed_at")[:12]
+        res = fetch_weather_with_fallback(
+            force=False,
+            max_cache_age_minutes=STALE_CACHE_MINUTES,
+        )
+        obs = list(WeatherObservation.objects.order_by("-observed_at")[:12])
+        latest = res.observation or (obs[0] if obs else None)
+        age_min = (
+            max(0, int((timezone.now() - latest.observed_at).total_seconds() // 60))
+            if latest is not None
+            else None
+        )
         return Response(
             {
-                "attribution": OPEN_METEO_ATTRIBUTION,
+                "attribution": res.attribution,
                 "classification": "FORECAST_RISK",
-                "provider_status": provider_status,
-                "degraded_message": degraded_message,
+                "provider_status": res.provider_status,
+                "provider_error": res.provider_error,
+                "degraded_message": res.degraded_message,
+                "observation_age_minutes": age_min,
                 "count": len(obs),
                 "results": WeatherObservationSerializer(obs, many=True).data,
             },
@@ -183,28 +220,41 @@ class WeatherMonitoringView(APIView):
 
 
 class WeatherRefreshView(APIView):
-    """POST /api/v1/monitoring/weather/refresh/ — Admin-triggered Open-Meteo ingestion."""
+    """POST /api/v1/monitoring/weather/refresh/ — Admin-triggered weather refresh with fallback."""
 
     permission_classes = [IsAegisAdmin]
 
     def post(self, request):
-        try:
-            obs, mode = refresh_open_meteo_observation()
-        except Exception:
+        force = str(request.data.get("force", "true")).lower() in ("true", "1", "yes")
+        res = fetch_weather_with_fallback(force=force)
+        if res.provider_status in ("DEGRADED_CACHED", "UNAVAILABLE"):
+            weather_logger.warning(
+                "weather_manual_refresh_degraded status=%s error=%s",
+                res.provider_status,
+                res.provider_error,
+            )
             return Response(
                 {
-                    "detail": (
-                        "Open-Meteo weather service is currently unreachable. "
-                        "Existing stored observations remain available."
-                    )
+                    "detail": res.degraded_message,
+                    "provider_status": res.provider_status,
+                    "provider_error": res.provider_error,
+                    "attribution": res.attribution,
+                    "observation": (
+                        WeatherObservationSerializer(res.observation).data
+                        if res.observation is not None
+                        else None
+                    ),
                 },
                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
+
         return Response(
             {
-                "status": mode,
-                "attribution": OPEN_METEO_ATTRIBUTION,
-                "observation": WeatherObservationSerializer(obs).data,
+                "status": res.mode,
+                "provider_status": res.provider_status,
+                "provider_error": res.provider_error,
+                "attribution": res.attribution,
+                "observation": WeatherObservationSerializer(res.observation).data,
             },
             status=status.HTTP_200_OK,
         )

@@ -6,14 +6,33 @@ import type { PublicAlertItem, WeatherObservationItem } from "../../api/types";
 interface MonitoringTabProps {
   weather: WeatherObservationItem[];
   weatherStatus?: string;
+  weatherError?: string;
   weatherDegradedMsg?: string;
   alerts: PublicAlertItem[];
   onRefresh: () => Promise<void>;
 }
 
+function formatObservationAge(ageMinutes?: number | null): string {
+  if (ageMinutes === undefined || ageMinutes === null) return "Unknown age";
+  if (ageMinutes < 1) return "Just now";
+  if (ageMinutes < 60) return `${ageMinutes}m ago`;
+  const hrs = Math.floor(ageMinutes / 60);
+  if (hrs < 24) return `${hrs}h ${ageMinutes % 60}m ago`;
+  const days = Math.floor(hrs / 24);
+  return `${days}d ${hrs % 24}h ago`;
+}
+
+const WEATHER_STATUS_STYLE: Record<string, string> = {
+  LIVE: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300",
+  CACHED: "border-sky-500/40 bg-sky-500/15 text-sky-300",
+  DEGRADED_CACHED: "border-amber-500/45 bg-amber-500/15 text-amber-300",
+  UNAVAILABLE: "border-red-500/45 bg-red-500/15 text-red-300",
+};
+
 export function MonitoringTab({
   weather,
   weatherStatus = "CACHED",
+  weatherError = "",
   weatherDegradedMsg = "",
   alerts,
   onRefresh,
@@ -84,11 +103,20 @@ export function MonitoringTab({
           <div className="flex items-center gap-2.5">
             <CloudRain className="h-5 w-5 text-sky-400" />
             <div>
-              <h2 className="text-sm font-bold text-white">
-                Weather Forecast &amp; Hazard Risk (Open-Meteo)
-              </h2>
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-sm font-bold text-white">
+                  Weather Forecast &amp; Hazard Risk
+                </h2>
+                <span
+                  className={`rounded-md border px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide ${
+                    WEATHER_STATUS_STYLE[weatherStatus] || WEATHER_STATUS_STYLE.CACHED
+                  }`}
+                >
+                  {weatherStatus.replace(/_/g, " ")}
+                </span>
+              </div>
               <p className="text-xs text-slate-400">
-                Forecast-based risk only — never automatically converted into confirmed incidents.
+                Primary: Open-Meteo · Fallback: MET Norway · Forecast-based risk only.
               </p>
             </div>
           </div>
@@ -98,51 +126,82 @@ export function MonitoringTab({
             className="inline-flex items-center gap-1.5 rounded-xl bg-sky-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-sky-500 disabled:opacity-50"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${refreshingWeather ? "animate-spin" : ""}`} />
-            {refreshingWeather ? "Fetching..." : "Refresh Open-Meteo"}
+            {refreshingWeather ? "Fetching..." : "Refresh Weather"}
           </button>
         </div>
 
         {weatherMsg && <p className="mt-3 text-xs text-sky-300">{weatherMsg}</p>}
+        {weatherStatus === "LIVE" && weatherError && (
+          <p className="mt-3 text-xs text-emerald-300">
+            Active fallback notice: {weatherError}
+          </p>
+        )}
         {(weatherStatus === "UNAVAILABLE" || weatherStatus === "DEGRADED_CACHED") && (
           <div className="mt-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200">
-            <strong>Weather Provider Degraded ({weatherStatus}):</strong>{" "}
+            <strong>Weather Provider Degraded ({weatherStatus.replace(/_/g, " ")}):</strong>{" "}
             {weatherDegradedMsg ||
-              "Open-Meteo is temporarily unreachable. Unavailable data is never treated as 0mm rainfall."}
+              "Live weather providers are temporarily unreachable. Unavailable readings are never shown as zero."}
+            {weatherError && (
+              <div className="mt-1 font-mono text-[11px] text-amber-300/90">
+                Diagnostics: {weatherError}
+              </div>
+            )}
           </div>
         )}
 
         {latest ? (
-          <div className="mt-4 grid gap-3 sm:grid-cols-4">
-            <div className="glass-card rounded-xl p-3.5">
-              <span className="text-[11px] text-slate-400">Forecast Risk Level</span>
-              <p className="mt-1 font-mono text-xl font-bold text-amber-300">
-                {latest.deterministic_risk_level} ({latest.deterministic_flood_risk_score})
-              </p>
-            </div>
-            <div className="glass-card rounded-xl p-3.5">
-              <span className="text-[11px] text-slate-400">Rainfall (1h / 24h)</span>
-              <p className="mt-1 font-mono text-xl font-bold text-white">
-                {latest.rainfall_mm_1h} / {latest.rainfall_mm_24h} mm
-              </p>
-            </div>
-            <div className="glass-card rounded-xl p-3.5">
-              <span className="text-[11px] text-slate-400">Wind / Temp</span>
-              <p className="mt-1 font-mono text-xl font-bold text-white">
-                {latest.wind_speed_kmh} km/h · {latest.temperature_c ?? "—"}°C
-              </p>
-            </div>
-            <div className="glass-card rounded-xl p-3.5">
-              <span className="text-[11px] text-slate-400">Source &amp; Timestamp</span>
-              <p className="mt-1 text-xs font-semibold text-sky-300">{latest.source_provider}</p>
-              <p className="font-mono text-[10px] text-slate-400">
-                {new Date(latest.observed_at).toLocaleString()}
-              </p>
-            </div>
-          </div>
+          (() => {
+            const avail = latest.field_availability;
+            const r1Text =
+              avail && !avail.rainfall_1h ? "Unavailable" : `${latest.rainfall_mm_1h} mm`;
+            const r24Text =
+              avail && !avail.rainfall_24h ? "Unavailable" : `${latest.rainfall_mm_24h} mm`;
+            const windText =
+              avail && !avail.wind_speed_kmh ? "Unavailable" : `${latest.wind_speed_kmh} km/h`;
+            const tempText =
+              (avail && !avail.temperature_c) || latest.temperature_c === null
+                ? "Unavailable"
+                : `${latest.temperature_c}°C`;
+            const isStale = weatherStatus === "DEGRADED_CACHED";
+
+            return (
+              <div className="mt-4 grid gap-3 sm:grid-cols-4">
+                <div className={`glass-card rounded-xl p-3.5 ${isStale ? "border-amber-500/35" : ""}`}>
+                  <span className="text-[11px] text-slate-400">Forecast Risk Level</span>
+                  <p className="mt-1 font-mono text-xl font-bold text-amber-300">
+                    {latest.deterministic_risk_level} ({latest.deterministic_flood_risk_score})
+                  </p>
+                </div>
+                <div className={`glass-card rounded-xl p-3.5 ${isStale ? "border-amber-500/35" : ""}`}>
+                  <span className="text-[11px] text-slate-400">Rainfall (1h / 24h)</span>
+                  <p className="mt-1 font-mono text-base font-bold text-white">
+                    {r1Text} / {r24Text}
+                  </p>
+                </div>
+                <div className={`glass-card rounded-xl p-3.5 ${isStale ? "border-amber-500/35" : ""}`}>
+                  <span className="text-[11px] text-slate-400">Wind / Temp</span>
+                  <p className="mt-1 font-mono text-base font-bold text-white">
+                    {windText} · {tempText}
+                  </p>
+                </div>
+                <div className={`glass-card rounded-xl p-3.5 ${isStale ? "border-amber-500/35" : ""}`}>
+                  <span className="text-[11px] text-slate-400">Provider &amp; Observation Age</span>
+                  <p className="mt-1 text-xs font-semibold text-sky-300">{latest.source_provider}</p>
+                  <p className="font-mono text-[10px] text-slate-300">
+                    {formatObservationAge(latest.observation_age_minutes)}
+                    {isStale ? " (stale cache)" : ""}
+                  </p>
+                  <p className="font-mono text-[10px] text-slate-500">
+                    {new Date(latest.observed_at).toLocaleString()}
+                  </p>
+                </div>
+              </div>
+            );
+          })()
         ) : (
           <p className="mt-4 text-xs text-slate-400">
-            No weather observations stored yet. Click &ldquo;Refresh Open-Meteo&rdquo; to ingest
-            live forecast data for Islamabad.
+            Weather data is currently unavailable. Click &ldquo;Refresh Weather&rdquo; to retry
+            Open-Meteo and MET Norway for Islamabad (PK-ISB).
           </p>
         )}
       </div>

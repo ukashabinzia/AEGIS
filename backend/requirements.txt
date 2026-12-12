@@ -8,3 +8,4 @@ whitenoise>=6.8,<7.0
 dj-database-url>=2.3,<3.0
 psycopg[binary]>=3.2,<4.0
 cryptography>=43.0
+certifi>=2024.0

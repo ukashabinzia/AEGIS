@@ -62,6 +62,7 @@ export function AdminPage() {
   const [recommendations, setRecommendations] = useState<RescueRecommendationItem[]>([]);
   const [weather, setWeather] = useState<WeatherObservationItem[]>([]);
   const [weatherStatus, setWeatherStatus] = useState<string>("CACHED");
+  const [weatherError, setWeatherError] = useState<string>("");
   const [weatherDegradedMsg, setWeatherDegradedMsg] = useState<string>("");
   const [alerts, setAlerts] = useState<PublicAlertItem[]>([]);
 
@@ -104,6 +105,7 @@ export function AdminPage() {
       setRecommendations(recRes.results);
       setWeather(wxRes.results);
       setWeatherStatus(wxRes.provider_status || "CACHED");
+      setWeatherError(wxRes.provider_error || "");
       setWeatherDegradedMsg(wxRes.degraded_message || "");
       setAlerts(alRes.results);
 
@@ -333,6 +335,7 @@ export function AdminPage() {
             <MonitoringTab
               weather={weather}
               weatherStatus={weatherStatus}
+              weatherError={weatherError}
               weatherDegradedMsg={weatherDegradedMsg}
               alerts={alerts}
               onRefresh={refreshAll}

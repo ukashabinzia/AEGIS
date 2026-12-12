@@ -200,14 +200,18 @@ export const aegisApi = {
     apiRequest<{
       attribution: string;
       classification: string;
-      provider_status?: string;
+      provider_status?: "LIVE" | "CACHED" | "DEGRADED_CACHED" | "UNAVAILABLE" | string;
+      provider_error?: string;
       degraded_message?: string;
+      observation_age_minutes?: number | null;
       count: number;
       results: WeatherObservationItem[];
     }>("/monitoring/weather/"),
   refreshWeather: () =>
     apiRequest<{
       status: string;
+      provider_status?: string;
+      provider_error?: string;
       attribution: string;
       observation: WeatherObservationItem;
     }>("/monitoring/weather/refresh/", { method: "POST" }),

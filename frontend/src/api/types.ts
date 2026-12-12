@@ -131,10 +131,17 @@ export interface WeatherObservationItem {
   latitude: number;
   longitude: number;
   observed_at: string;
+  observation_age_minutes?: number;
   rainfall_mm_1h: number;
   rainfall_mm_24h: number;
   wind_speed_kmh: number;
   temperature_c: number | null;
+  field_availability?: {
+    rainfall_1h: boolean;
+    rainfall_24h: boolean;
+    wind_speed_kmh: boolean;
+    temperature_c: boolean;
+  };
   deterministic_flood_risk_score: number;
   deterministic_risk_level: "LOW" | "MODERATE" | "HIGH" | "EXTREME";
   classification: string;
