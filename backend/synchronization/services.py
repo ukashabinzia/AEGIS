@@ -3,7 +3,7 @@
 import json
 import uuid
 from cryptography.exceptions import InvalidTag
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.utils import timezone
 
 from core.e2e_crypto import (
@@ -318,13 +318,31 @@ def process_single_offline_message(raw_message: dict, authenticated_user=None) -
     e2e = envelope.get("encrypted_envelope")
 
     with transaction.atomic():
-        existing = OfflineSyncRecord.objects.select_for_update().filter(
-            message_id=msg_id
-        ).first()
+        # Atomic lock/claim on message_id prevents concurrent sync workers from creating duplicate incidents
+        try:
+            with transaction.atomic():
+                existing, created = OfflineSyncRecord.objects.get_or_create(
+                    message_id=msg_id,
+                    defaults={
+                        "message_type": msg_type,
+                        "sender_device_id": sender_device_id,
+                        "payload": {},
+                        "processing_status": OfflineSyncRecord.ProcessingStatus.FAILED,
+                        "acknowledgement_status": OfflineSyncRecord.AcknowledgementStatus.REJECTED,
+                        "acknowledgement_message": "Claimed for transactional processing.",
+                    },
+                )
+        except IntegrityError:
+            created = False
+            existing = OfflineSyncRecord.objects.filter(message_id=msg_id).first()
+
+        if existing is not None:
+            existing = OfflineSyncRecord.objects.select_for_update().get(pk=existing.pk)
 
         # Idempotency / Replay protection: already-accepted message is acknowledged without duplicates
         if (
-            existing is not None
+            not created
+            and existing is not None
             and existing.processing_status == OfflineSyncRecord.ProcessingStatus.ACCEPTED
         ):
             return {

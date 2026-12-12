@@ -1,23 +1,19 @@
 import { useCallback, useEffect, useState } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { useNavigate } from "react-router-dom";
 import {
   Building2,
   CloudRain,
-  Cpu,
   LayoutDashboard,
   ListChecks,
   LogOut,
   Map as MapIcon,
-  Network,
   RefreshCw,
   Shield,
   ShieldAlert,
   UserCheck,
-  Users,
 } from "lucide-react";
 import { aegisApi } from "../../api/aegisApi";
 import type {
-  AIOperationalOverviewResponse,
   AIStatusResponse,
   AuthUserProfile,
   EmergencyStationItem,
@@ -27,24 +23,19 @@ import type {
   PublicAlertItem,
   RescueRecommendationItem,
   RescueTeamItem,
-  TeamAssignmentItem,
   WeatherObservationItem,
 } from "../../api/types";
 import { IncidentMap } from "../../components/IncidentMap";
 import { AdminUsersTab } from "./AdminUsersTab";
 import { IncidentsTab } from "./IncidentsTab";
-import { IntelligenceTab } from "./IntelligenceTab";
 import { MonitoringTab } from "./MonitoringTab";
 import { OverviewTab } from "./OverviewTab";
 import { StationsTab } from "./StationsTab";
-import { TeamsRecsTab } from "./TeamsRecsTab";
 
 type AdminTab =
   | "overview"
   | "map"
   | "incidents"
-  | "intelligence"
-  | "teams"
   | "stations"
   | "monitoring"
   | "admins";
@@ -52,10 +43,8 @@ type AdminTab =
 const BASE_NAV_ITEMS: Array<{ id: AdminTab; label: string; icon: typeof LayoutDashboard }> = [
   { id: "overview", label: "Overview", icon: LayoutDashboard },
   { id: "map", label: "Operational Map", icon: MapIcon },
-  { id: "incidents", label: "Incidents", icon: ListChecks },
-  { id: "intelligence", label: "Intelligence", icon: Cpu },
-  { id: "teams", label: "Units & Approvals", icon: Users },
-  { id: "stations", label: "Stations", icon: Building2 },
+  { id: "incidents", label: "Incidents & Approvals", icon: ListChecks },
+  { id: "stations", label: "Stations & Units", icon: Building2 },
   { id: "monitoring", label: "Weather & Alerts", icon: CloudRain },
 ];
 
@@ -67,13 +56,13 @@ export function AdminPage() {
   const [activeTab, setActiveTab] = useState<AdminTab>("overview");
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [aiStatus, setAiStatus] = useState<AIStatusResponse | null>(null);
-  const [aiOverview, setAiOverview] = useState<AIOperationalOverviewResponse | null>(null);
   const [incidents, setIncidents] = useState<IncidentSummary[]>([]);
   const [teams, setTeams] = useState<RescueTeamItem[]>([]);
   const [stations, setStations] = useState<EmergencyStationItem[]>([]);
   const [recommendations, setRecommendations] = useState<RescueRecommendationItem[]>([]);
-  const [assignments, setAssignments] = useState<TeamAssignmentItem[]>([]);
   const [weather, setWeather] = useState<WeatherObservationItem[]>([]);
+  const [weatherStatus, setWeatherStatus] = useState<string>("CACHED");
+  const [weatherDegradedMsg, setWeatherDegradedMsg] = useState<string>("");
   const [alerts, setAlerts] = useState<PublicAlertItem[]>([]);
 
   const [selectedDetail, setSelectedDetail] = useState<IncidentDetail | null>(null);
@@ -96,28 +85,26 @@ export function AdminPage() {
     setLoading(true);
     setError(null);
     try {
-      const [h, ai, overview, incRes, teamRes, stationRes, recRes, asnRes, wxRes, alRes] =
+      const [h, ai, incRes, teamRes, stationRes, recRes, wxRes, alRes] =
         await Promise.all([
           aegisApi.getHealth(),
           aegisApi.getAIStatus(),
-          aegisApi.getAIOverview(),
           aegisApi.listIncidents(),
           aegisApi.listTeams(),
           aegisApi.listStations(),
           aegisApi.listRecommendations("ALL"),
-          aegisApi.listAssignments(),
           aegisApi.getWeather(),
           aegisApi.getAlerts(),
         ]);
       setHealth(h);
       setAiStatus(ai);
-      setAiOverview(overview);
       setIncidents(incRes.results);
       setTeams(teamRes.results);
       setStations(stationRes.results);
       setRecommendations(recRes.results);
-      setAssignments(asnRes.results);
       setWeather(wxRes.results);
+      setWeatherStatus(wxRes.provider_status || "CACHED");
+      setWeatherDegradedMsg(wxRes.degraded_message || "");
       setAlerts(alRes.results);
 
       const targetId = selectedDetail?.id || incRes.results[0]?.id;
@@ -163,7 +150,7 @@ export function AdminPage() {
 
   async function handleSelectIncident(inc: IncidentSummary) {
     await loadIncidentDetail(inc.id);
-    if (activeTab === "overview") setActiveTab("incidents");
+    if (activeTab === "overview" || activeTab === "map") setActiveTab("incidents");
   }
 
   const pendingRecCount = recommendations.filter(
@@ -184,20 +171,20 @@ export function AdminPage() {
 
   return (
     <div className="flex min-h-screen text-slate-100">
-      {/* Desktop Sidebar */}
+      {/* Desktop Sidebar (Admin Command Centre Only) */}
       <aside className="hidden w-64 shrink-0 flex-col border-r border-slate-800/70 bg-navy-950/80 backdrop-blur-xl lg:flex">
         <div className="border-b border-slate-800/80 px-5 py-4">
-          <Link to="/" className="flex items-center gap-2.5">
-            <div className="flex h-8 w-8 items-center justify-center rounded-xl border border-red-500/40 bg-red-500/15 text-red-400">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-8 w-8 items-center justify-center rounded-xl border border-[#D92D3A]/40 bg-[#D92D3A]/15 text-[#D92D3A]">
               <ShieldAlert className="h-4 w-4" />
             </div>
             <div>
               <div className="text-sm font-bold tracking-wider text-white">AEGIS</div>
               <div className="text-[10px] uppercase tracking-widest text-slate-400">
-                Command Centre
+                Admin Command Centre
               </div>
             </div>
-          </Link>
+          </div>
         </div>
 
         <nav className="flex-1 space-y-1 p-3">
@@ -210,7 +197,7 @@ export function AdminPage() {
                 onClick={() => setActiveTab(item.id)}
                 className={`flex w-full items-center justify-between rounded-xl px-3 py-2.5 text-xs font-semibold transition ${
                   active
-                    ? "bg-red-600/15 text-red-300 ring-1 ring-red-500/35"
+                    ? "bg-[#D92D3A]/15 text-red-300 ring-1 ring-[#D92D3A]/40"
                     : "text-slate-300 hover:bg-slate-800/60 hover:text-white"
                 }`}
               >
@@ -218,7 +205,7 @@ export function AdminPage() {
                   <Icon className="h-4 w-4" />
                   {item.label}
                 </span>
-                {item.id === "teams" && pendingRecCount > 0 && (
+                {item.id === "incidents" && pendingRecCount > 0 && (
                   <span className="rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[10px] text-amber-300">
                     {pendingRecCount}
                   </span>
@@ -229,13 +216,6 @@ export function AdminPage() {
         </nav>
 
         <div className="space-y-2 border-t border-slate-800/80 p-4 text-xs">
-          <Link
-            to="/network-lab"
-            className="flex items-center justify-center gap-2 rounded-xl border border-slate-700/80 bg-navy-900/70 px-3 py-2 font-semibold text-slate-300 hover:border-emerald-500/50 hover:text-white"
-          >
-            <Network className="h-3.5 w-3.5 text-emerald-400" />
-            AEGIS Network Lab
-          </Link>
           <button
             onClick={handleLogout}
             className="flex w-full items-center justify-center gap-2 rounded-xl border border-slate-800 px-3 py-2 font-semibold text-slate-400 hover:border-red-500/40 hover:text-red-300"
@@ -269,7 +249,6 @@ export function AdminPage() {
           </div>
 
           <div className="flex items-center gap-2.5">
-            {/* Authenticated Admin Identity (Read-Only, from Backend Session) */}
             {authUser && (
               <span className="hidden items-center gap-1.5 rounded-xl border border-slate-700/80 bg-navy-900/80 px-3 py-1.5 text-xs text-slate-200 sm:inline-flex">
                 <UserCheck className="h-3.5 w-3.5 text-sky-400" />
@@ -333,20 +312,10 @@ export function AdminPage() {
             <IncidentsTab
               incidents={incidents}
               teams={teams}
+              recommendations={recommendations}
               selectedDetail={selectedDetail}
               loadingDetail={loadingDetail}
               onSelectIncident={(inc) => loadIncidentDetail(inc.id)}
-              onRefresh={refreshAll}
-            />
-          )}
-
-          {activeTab === "intelligence" && <IntelligenceTab overview={aiOverview} />}
-
-          {activeTab === "teams" && (
-            <TeamsRecsTab
-              teams={teams}
-              recommendations={recommendations}
-              assignments={assignments}
               onRefresh={refreshAll}
             />
           )}
@@ -361,7 +330,13 @@ export function AdminPage() {
           )}
 
           {activeTab === "monitoring" && (
-            <MonitoringTab weather={weather} alerts={alerts} onRefresh={refreshAll} />
+            <MonitoringTab
+              weather={weather}
+              weatherStatus={weatherStatus}
+              weatherDegradedMsg={weatherDegradedMsg}
+              alerts={alerts}
+              onRefresh={refreshAll}
+            />
           )}
 
           {activeTab === "admins" && authUser?.is_superuser && <AdminUsersTab />}

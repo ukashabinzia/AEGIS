@@ -111,6 +111,7 @@ class ReconciliationEngine:
                 rules_applied.append("OFFICIAL_WARNING_CORROBORATION_BOOST")
             elif (
                 incident.incident_type in WEATHER_LINKED_TYPES
+                and not incident.is_sos
                 and URGENCY_RANK.get(urgency, 0) >= 3
                 and mon_data_avail
                 and mon_risk_level == "LOW"
@@ -156,21 +157,29 @@ class ReconciliationEngine:
                 )
                 rules_applied.append("HOLD_FOR_DUPLICATE_VERIFICATION")
             elif v_status == "UNVERIFIED_SINGLE_REPORT" and urgency == "CRITICAL":
-                conflicts.append(
-                    ReconciliationConflict(
-                        conflict_code="UNCORROBORATED_CRITICAL_REPORT",
-                        severity="MEDIUM",
-                        involved_agents=[
-                            "incident_triage_agent",
-                            "incident_verification_agent",
-                        ],
-                        description=(
-                            "Critical urgency is based on a single uncorroborated report; "
-                            "field verification is advised alongside staging."
-                        ),
+                # Authenticated citizen SOS is NOT a cross-agent contradiction; note corroboration gap only
+                if incident.is_sos and incident.created_by_id is not None:
+                    note = "Single authenticated citizen SOS; field confirmation pending alongside dispatch review."
+                    if note not in missing_info_seen:
+                        missing_info_seen.add(note)
+                        missing_information.append(note)
+                    rules_applied.append("AUTHENTICATED_SOS_SINGLE_REPORT_ACCEPTED")
+                else:
+                    conflicts.append(
+                        ReconciliationConflict(
+                            conflict_code="UNCORROBORATED_CRITICAL_REPORT",
+                            severity="MEDIUM",
+                            involved_agents=[
+                                "incident_triage_agent",
+                                "incident_verification_agent",
+                            ],
+                            description=(
+                                "Critical urgency is based on a single uncorroborated report; "
+                                "field verification is advised alongside staging."
+                            ),
+                        )
                     )
-                )
-                rules_applied.append("FLAG_SINGLE_REPORT_CRITICAL")
+                    rules_applied.append("FLAG_SINGLE_REPORT_CRITICAL")
 
         # Rule 3: Compare Urgency vs. Resource Availability
         avail_count = 0

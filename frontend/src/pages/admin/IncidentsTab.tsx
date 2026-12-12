@@ -1,11 +1,12 @@
 import { useEffect, useState } from "react";
-import { CheckCircle2, Lock, MapPin, Search, ShieldCheck, Siren, X } from "lucide-react";
+import { CheckCircle2, Lock, MapPin, Search, ShieldCheck, Siren, X, XCircle } from "lucide-react";
 import { aegisApi } from "../../api/aegisApi";
 import type {
   IncidentDetail,
   IncidentStatus,
   IncidentSummary,
   IncidentType,
+  RescueRecommendationItem,
   RescueTeamItem,
   Severity,
 } from "../../api/types";
@@ -14,6 +15,7 @@ import { SeverityBadge, StatusBadge } from "../../components/Badges";
 interface IncidentsTabProps {
   incidents: IncidentSummary[];
   teams: RescueTeamItem[];
+  recommendations?: RescueRecommendationItem[];
   selectedDetail: IncidentDetail | null;
   loadingDetail: boolean;
   onSelectIncident: (inc: IncidentSummary) => void;
@@ -27,6 +29,7 @@ const ALL_STATUSES: IncidentStatus[] = [
   "IN_PROGRESS",
   "RESOLVED",
   "FALSE_ALARM",
+  "REJECTED",
 ];
 
 const ALL_SEVERITIES: Severity[] = ["CRITICAL", "HIGH", "MEDIUM", "LOW"];
@@ -54,6 +57,7 @@ const COMPATIBLE_CATEGORIES: Record<string, string[]> = {
 export function IncidentsTab({
   incidents,
   teams,
+  recommendations = [],
   selectedDetail,
   loadingDetail,
   onSelectIncident,
@@ -61,6 +65,7 @@ export function IncidentsTab({
 }: IncidentsTabProps) {
   const [search, setSearch] = useState("");
   const [sosOnly, setSosOnly] = useState(false);
+  const [pendingApprovalOnly, setPendingApprovalOnly] = useState(false);
   const [statusFilter, setStatusFilter] = useState("");
   const [severityFilter, setSeverityFilter] = useState("");
   const [typeFilter, setTypeFilter] = useState("");
@@ -69,9 +74,16 @@ export function IncidentsTab({
   const [newStatus, setNewStatus] = useState<IncidentStatus>("VERIFIED");
   const [overrideSeverity, setOverrideSeverity] = useState<Severity | "">("");
   const [reason, setReason] = useState("");
+  const [approvalNote, setApprovalNote] = useState("");
   const [assignTeamId, setAssignTeamId] = useState("");
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const pendingIncidentIds = new Set(
+    recommendations
+      .filter((r) => r.approval_status === "PENDING_REVIEW")
+      .map((r) => r.incident)
+  );
 
   useEffect(() => {
     if (selectedDetail) {
@@ -115,7 +127,9 @@ export function IncidentsTab({
   const filtered = incidents
     .filter((inc) => {
       if (sosOnly && !inc.is_sos) return false;
+      if (pendingApprovalOnly && !pendingIncidentIds.has(inc.id)) return false;
       if (statusFilter && inc.status !== statusFilter) return false;
+      if (!statusFilter && inc.status === "REJECTED") return false;
       if (severityFilter && inc.severity !== severityFilter) return false;
       if (typeFilter && inc.incident_type !== typeFilter) return false;
       if (search.trim()) {
@@ -186,6 +200,52 @@ export function IncidentsTab({
       setFeedback({
         ok: false,
         text: err instanceof Error ? err.message : "Failed to assign unit.",
+      });
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleApproveRec(recId: string, assignTeam: boolean) {
+    setSaving(true);
+    setFeedback(null);
+    try {
+      const res = await aegisApi.approveRecommendation(recId, {
+        review_notes: approvalNote.trim() || "Approved from Incidents & Approvals.",
+        assign_team: assignTeam,
+      });
+      setApprovalNote("");
+      setFeedback({ ok: true, text: res.detail });
+      await onRefresh();
+    } catch (err) {
+      setFeedback({
+        ok: false,
+        text: err instanceof Error ? err.message : "Approval failed.",
+      });
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleRejectRec(recId: string) {
+    const note = approvalNote.trim() || "Rejected by administrator.";
+    if (!window.confirm("Reject this incident and remove it from the active operational map?")) {
+      return;
+    }
+    setSaving(true);
+    setFeedback(null);
+    try {
+      const res = await aegisApi.rejectRecommendation(recId, {
+        review_notes: note,
+        reject_incident: true,
+      });
+      setApprovalNote("");
+      setFeedback({ ok: true, text: res.detail });
+      await onRefresh();
+    } catch (err) {
+      setFeedback({
+        ok: false,
+        text: err instanceof Error ? err.message : "Rejection failed.",
       });
     } finally {
       setSaving(false);
@@ -413,6 +473,75 @@ export function IncidentsTab({
         );
       })()}
 
+      {/* Consolidated Human Approval Actions (inside selected incident detail) */}
+      {(() => {
+        const pendingRecs = (selectedDetail.recommendations || []).filter(
+          (r) => r.approval_status === "PENDING_REVIEW"
+        );
+        if (pendingRecs.length === 0) return null;
+        return (
+          <div className="space-y-2.5 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3.5 text-xs">
+            <div className="flex items-center justify-between">
+              <span className="font-bold uppercase tracking-wider text-amber-300">
+                Pending Human Approval ({pendingRecs.length})
+              </span>
+              <span className="text-[10px] text-amber-200/80">Mandatory dispatcher sign-off</span>
+            </div>
+            {pendingRecs.map((rec) => (
+              <div key={rec.id} className="space-y-2 rounded-lg border border-amber-500/25 bg-navy-950/70 p-3">
+                <p className="font-semibold text-white">{rec.recommendation_text}</p>
+                {rec.escalation_reason && (
+                  <p className="text-[11px] text-amber-200">
+                    <strong>Reason:</strong> {rec.escalation_reason}
+                  </p>
+                )}
+                {rec.recommended_team_name && (
+                  <p className="text-[11px] text-sky-300">
+                    Recommended Unit: <strong>{rec.recommended_team_name}</strong> ({rec.recommended_team_code})
+                  </p>
+                )}
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <input
+                    type="text"
+                    value={approvalNote}
+                    onChange={(e) => setApprovalNote(e.target.value)}
+                    placeholder="Approval / rejection reason..."
+                    className="min-w-[150px] flex-1 rounded-lg border border-slate-700 bg-navy-900 px-2.5 py-1.5 text-xs text-slate-100"
+                  />
+                  {rec.recommended_team ? (
+                    <button
+                      type="button"
+                      onClick={() => handleApproveRec(rec.id, true)}
+                      disabled={saving}
+                      className="rounded-lg bg-[#23865B] px-3 py-1.5 font-bold text-white hover:opacity-90 disabled:opacity-50"
+                    >
+                      Approve &amp; Assign
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => handleApproveRec(rec.id, false)}
+                      disabled={saving}
+                      className="rounded-lg bg-[#23865B] px-3 py-1.5 font-bold text-white hover:opacity-90 disabled:opacity-50"
+                    >
+                      Approve
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => handleRejectRec(rec.id)}
+                    disabled={saving}
+                    className="inline-flex items-center gap-1 rounded-lg border border-[#D92D3A]/60 bg-[#D92D3A]/20 px-3 py-1.5 font-bold text-red-200 hover:bg-[#D92D3A]/35 disabled:opacity-50"
+                  >
+                    <XCircle className="h-3.5 w-3.5" /> Reject
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        );
+      })()}
+
       {/* AI Triage Summary */}
       {latestAnalysis && (
         <div className="rounded-xl border border-slate-800 bg-navy-950/60 p-3.5 text-xs">
@@ -588,20 +717,33 @@ export function IncidentsTab({
                 ))}
               </select>
             </div>
-            <div className="flex items-center justify-between text-[11px]">
-              <button
-                type="button"
-                onClick={() => setSosOnly(!sosOnly)}
-                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 font-semibold transition ${
-                  sosOnly
-                    ? "border-[#D92D3A] bg-[#D92D3A]/20 text-red-200"
-                    : "border-slate-700 text-slate-300 hover:border-slate-500"
-                }`}
-              >
-                <Siren className="h-3 w-3 text-[#D92D3A]" />
-                {sosOnly ? "Showing SOS Only" : "Filter Critical SOS"}
-              </button>
-              <span className="text-slate-400">{filtered.length} incident(s)</span>
+            <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px]">
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setSosOnly(!sosOnly)}
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 font-semibold transition ${
+                    sosOnly
+                      ? "border-[#D92D3A] bg-[#D92D3A]/20 text-red-200"
+                      : "border-slate-700 text-slate-300 hover:border-slate-500"
+                  }`}
+                >
+                  <Siren className="h-3 w-3 text-[#D92D3A]" />
+                  SOS
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPendingApprovalOnly(!pendingApprovalOnly)}
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 font-semibold transition ${
+                    pendingApprovalOnly
+                      ? "border-amber-400 bg-amber-500/20 text-amber-200"
+                      : "border-slate-700 text-slate-300 hover:border-slate-500"
+                  }`}
+                >
+                  Approvals ({pendingIncidentIds.size})
+                </button>
+              </div>
+              <span className="text-slate-400">{filtered.length} shown</span>
             </div>
           </div>
 

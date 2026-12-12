@@ -220,4 +220,13 @@ class RetryPolicyTest {
         assertTrue(E2EEncryptionEngine.verifySignedRsaKeyBundle("rsa3072-abc", rsaPubB64, bundleSig, ecPubB64))
         assertFalse(E2EEncryptionEngine.verifySignedRsaKeyBundle("rsa3072-tampered", rsaPubB64, bundleSig, ecPubB64))
     }
+
+    @Test
+    fun nearbyConnectionTieBreaker_preventsMutualCollisionBetweenTwoPeers() {
+        val phoneA = "AEGIS:android-1111aaaa"
+        val phoneB = "AEGIS:android-9999zzzz"
+        // Exactly one peer initiates immediately; the other waits for fallback
+        assertTrue(NearbyRelayManager.shouldInitiateImmediately(phoneA, phoneB))
+        assertFalse(NearbyRelayManager.shouldInitiateImmediately(phoneB, phoneA))
+    }
 }

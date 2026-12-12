@@ -338,6 +338,7 @@ class RecommendationRejectView(APIView):
                 status=status.HTTP_200_OK,
             )
         review_notes = str(request.data.get("review_notes", "")).strip()[:1000]
+        reject_incident = bool(request.data.get("reject_incident", True))
         recommendation.approval_status = RescueRecommendation.ApprovalStatus.REJECTED
         recommendation.reviewed_by = request.user.username
         recommendation.review_notes = review_notes or "Rejected by administrator."
@@ -345,17 +346,25 @@ class RecommendationRejectView(APIView):
         recommendation.save(
             update_fields=["approval_status", "reviewed_by", "review_notes", "reviewed_at"]
         )
+
+        incident = recommendation.incident
+        prev_status = incident.status
+        if reject_incident and incident.is_active:
+            incident.status = Incident.Status.REJECTED
+            incident.save(update_fields=["status", "updated_at"])
+
         IncidentStatusHistory.objects.create(
-            incident=recommendation.incident,
-            previous_status=recommendation.incident.status,
-            new_status=recommendation.incident.status,
+            incident=incident,
+            previous_status=prev_status,
+            new_status=incident.status,
             changed_by=request.user.username,
-            reason=f"Recommendation rejected: {recommendation.review_notes}",
+            reason=f"Rejected by {request.user.username}: {recommendation.review_notes}",
         )
         return Response(
             {
-                "detail": "Recommendation rejected and logged in audit history.",
+                "detail": "Incident recommendation rejected and removed from active operational queue.",
                 "recommendation": RescueRecommendationSerializer(recommendation).data,
+                "incident_status": incident.status,
             },
             status=status.HTTP_200_OK,
         )

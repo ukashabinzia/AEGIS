@@ -17,7 +17,8 @@ export type IncidentStatus =
   | "DISPATCH_PENDING"
   | "IN_PROGRESS"
   | "RESOLVED"
-  | "FALSE_ALARM";
+  | "FALSE_ALARM"
+  | "REJECTED";
 
 export type TeamAvailability =
   | "AVAILABLE"

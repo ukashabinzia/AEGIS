@@ -33,6 +33,7 @@ class Incident(models.Model):
         IN_PROGRESS = "IN_PROGRESS", "In Progress"
         RESOLVED = "RESOLVED", "Resolved"
         FALSE_ALARM = "FALSE_ALARM", "False Alarm"
+        REJECTED = "REJECTED", "Rejected"
 
     class Source(models.TextChoices):
         ONLINE = "ONLINE", "Online Direct"

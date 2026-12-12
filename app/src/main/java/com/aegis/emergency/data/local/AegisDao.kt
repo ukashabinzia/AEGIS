@@ -13,10 +13,16 @@ interface AegisDao {
 
     @Query(
         "SELECT * FROM outbox_messages " +
-            "WHERE deliveryStatus NOT IN ('SYNCED_SERVER', 'EXPIRED') " +
+            "WHERE deliveryStatus NOT IN ('SYNCED_SERVER', 'EXPIRED', 'SYNCING_SERVER') " +
             "ORDER BY updatedAtEpochMs ASC"
     )
     suspend fun getPendingForCloudSync(): List<OutboxMessageEntity>
+
+    @Query(
+        "UPDATE outbox_messages SET deliveryStatus = 'QUEUED_FOR_CLOUD', updatedAtEpochMs = :updatedAt " +
+            "WHERE deliveryStatus = 'SYNCING_SERVER'"
+    )
+    suspend fun recoverInterruptedSyncing(updatedAt: Long = System.currentTimeMillis()): Int
 
     @Query(
         "SELECT * FROM outbox_messages " +

@@ -5,11 +5,19 @@ import type { PublicAlertItem, WeatherObservationItem } from "../../api/types";
 
 interface MonitoringTabProps {
   weather: WeatherObservationItem[];
+  weatherStatus?: string;
+  weatherDegradedMsg?: string;
   alerts: PublicAlertItem[];
   onRefresh: () => Promise<void>;
 }
 
-export function MonitoringTab({ weather, alerts, onRefresh }: MonitoringTabProps) {
+export function MonitoringTab({
+  weather,
+  weatherStatus = "CACHED",
+  weatherDegradedMsg = "",
+  alerts,
+  onRefresh,
+}: MonitoringTabProps) {
   const [refreshingWeather, setRefreshingWeather] = useState(false);
   const [weatherMsg, setWeatherMsg] = useState<string | null>(null);
 
@@ -95,6 +103,13 @@ export function MonitoringTab({ weather, alerts, onRefresh }: MonitoringTabProps
         </div>
 
         {weatherMsg && <p className="mt-3 text-xs text-sky-300">{weatherMsg}</p>}
+        {(weatherStatus === "UNAVAILABLE" || weatherStatus === "DEGRADED_CACHED") && (
+          <div className="mt-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200">
+            <strong>Weather Provider Degraded ({weatherStatus}):</strong>{" "}
+            {weatherDegradedMsg ||
+              "Open-Meteo is temporarily unreachable. Unavailable data is never treated as 0mm rainfall."}
+          </div>
+        )}
 
         {latest ? (
           <div className="mt-4 grid gap-3 sm:grid-cols-4">

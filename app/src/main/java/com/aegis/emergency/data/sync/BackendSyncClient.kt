@@ -19,8 +19,11 @@ import com.aegis.emergency.protocol.AegisAlertEnvelope
 import com.aegis.emergency.protocol.AegisEnvelope
 import com.aegis.emergency.protocol.AlertSignatureVerifier
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -124,7 +127,11 @@ object AegisPreferences {
 
 enum class BackendReachability {
     UNKNOWN,
+    NO_INTERNET,
+    WAKING_UP,
     REACHABLE,
+    AUTH_EXPIRED,
+    REQUEST_REJECTED,
     UNREACHABLE,
 }
 
@@ -144,9 +151,62 @@ data class AuthActionOutcome(
 class BackendSyncClient(private val context: Context) {
     private val authStorage = SecureAuthStorage(context)
     private val http = OkHttpClient.Builder()
-        .connectTimeout(8, TimeUnit.SECONDS)
-        .readTimeout(12, TimeUnit.SECONDS)
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
         .build()
+
+    /**
+     * Render cold-start-aware health probe distinguishing:
+     * NO_INTERNET, WAKING_UP, REACHABLE, AUTH_EXPIRED, REQUEST_REJECTED, and UNREACHABLE.
+     * Never marks UNREACHABLE on a single cold-start timeout without one bounded retry.
+     */
+    suspend fun probeBackendHealth(): BackendReachability = withContext(Dispatchers.IO) {
+        if (!hasActiveInternet()) {
+            _reachability.value = BackendReachability.NO_INTERNET
+            return@withContext BackendReachability.NO_INTERNET
+        }
+        val req = Request.Builder()
+            .url("${AegisPreferences.getBackendUrl()}/health/")
+            .get()
+            .build()
+        for (attempt in 1..2) {
+            try {
+                http.newCall(req).execute().use { resp ->
+                    when {
+                        resp.isSuccessful -> {
+                            _reachability.value = BackendReachability.REACHABLE
+                            return@withContext BackendReachability.REACHABLE
+                        }
+                        resp.code == 401 -> {
+                            _reachability.value = BackendReachability.AUTH_EXPIRED
+                            return@withContext BackendReachability.AUTH_EXPIRED
+                        }
+                        resp.code in 502..504 && attempt == 1 -> {
+                            _reachability.value = BackendReachability.WAKING_UP
+                        }
+                        resp.code in 400..499 -> {
+                            _reachability.value = BackendReachability.REQUEST_REJECTED
+                            return@withContext BackendReachability.REQUEST_REJECTED
+                        }
+                        else -> {
+                            _reachability.value = BackendReachability.UNREACHABLE
+                            return@withContext BackendReachability.UNREACHABLE
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                if (attempt == 1) {
+                    _reachability.value = BackendReachability.WAKING_UP
+                    delay(2_000L)
+                } else {
+                    _reachability.value = BackendReachability.UNREACHABLE
+                    return@withContext BackendReachability.UNREACHABLE
+                }
+            }
+        }
+        _reachability.value
+    }
 
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
 
@@ -687,152 +747,167 @@ class BackendSyncClient(private val context: Context) {
 
     suspend fun syncPendingBatch(manualTrigger: Boolean = false): SyncBatchOutcome =
         withContext(Dispatchers.IO) {
-            val dao = AegisDatabase.getInstance(context).aegisDao()
-            if (manualTrigger) {
-                dao.rearmFailedForCloudRetry()
-            }
+            // Process-wide Mutex prevents concurrent NetworkCallback + WorkManager + UI duplicate POSTs
+            syncMutex.withLock {
+                val dao = AegisDatabase.getInstance(context).aegisDao()
+                dao.recoverInterruptedSyncing()
+                if (manualTrigger) {
+                    dao.rearmFailedForCloudRetry()
+                }
 
-            val pending = dao.getPendingForCloudSync()
-            if (pending.isEmpty()) {
-                return@withContext SyncBatchOutcome(
-                    syncedCount = 0,
-                    backendReachable = _reachability.value == BackendReachability.REACHABLE,
-                    hasRetryablePending = false,
-                    message = "No pending messages to synchronize.",
-                )
-            }
-            if (!hasActiveInternet()) {
-                return@withContext SyncBatchOutcome(
-                    syncedCount = 0,
-                    backendReachable = false,
-                    hasRetryablePending = true,
-                    message = "No validated internet connection.",
-                )
-            }
+                val pending = dao.getPendingForCloudSync()
+                if (pending.isEmpty()) {
+                    return@withLock SyncBatchOutcome(
+                        syncedCount = 0,
+                        backendReachable = _reachability.value == BackendReachability.REACHABLE,
+                        hasRetryablePending = false,
+                        message = "All messages synced.",
+                    )
+                }
+                if (!hasActiveInternet()) {
+                    _reachability.value = BackendReachability.NO_INTERNET
+                    return@withLock SyncBatchOutcome(
+                        syncedCount = 0,
+                        backendReachable = false,
+                        hasRetryablePending = true,
+                        message = "Waiting for internet connection.",
+                    )
+                }
 
-            val carrierId = AegisPreferences.getOrCreateDeviceId(context)
-            val messagesArray = JSONArray()
-            val validPending = mutableListOf<OutboxMessageEntity>()
-            val nowMs = System.currentTimeMillis()
+                val carrierId = AegisPreferences.getOrCreateDeviceId(context)
+                val messagesArray = JSONArray()
+                val validPending = mutableListOf<OutboxMessageEntity>()
+                val nowMs = System.currentTimeMillis()
 
-            for (item in pending) {
-                val env = item.toEnvelope()
-                if (env.isExpired()) {
+                for (item in pending) {
+                    val env = item.toEnvelope()
+                    if (env.isExpired()) {
+                        dao.updateDeliveryStatus(
+                            messageId = item.messageId,
+                            status = DeliveryStatus.EXPIRED,
+                            error = "Envelope expired before cloud sync",
+                        )
+                        continue
+                    }
+                    if (!manualTrigger && item.deliveryStatus == DeliveryStatus.DELIVERY_FAILED) {
+                        continue
+                    }
                     dao.updateDeliveryStatus(
                         messageId = item.messageId,
-                        status = DeliveryStatus.EXPIRED,
-                        error = "Envelope expired before cloud sync",
+                        status = DeliveryStatus.SYNCING_SERVER,
+                        error = null,
                     )
-                    continue
+                    dao.recordAttempt(item.messageId, nowMs)
+                    validPending.add(item)
+                    messagesArray.put(env.toBackendSyncMessage(carrierId))
                 }
-                if (!manualTrigger && item.deliveryStatus == DeliveryStatus.DELIVERY_FAILED) {
-                    continue
+
+                if (validPending.isEmpty()) {
+                    return@withLock SyncBatchOutcome(
+                        syncedCount = 0,
+                        backendReachable = _reachability.value == BackendReachability.REACHABLE,
+                        hasRetryablePending = false,
+                        message = "No eligible messages ready for cloud sync.",
+                    )
                 }
-                dao.recordAttempt(item.messageId, nowMs)
-                validPending.add(item)
-                messagesArray.put(env.toBackendSyncMessage(carrierId))
-            }
 
-            if (validPending.isEmpty()) {
-                return@withContext SyncBatchOutcome(
-                    syncedCount = 0,
-                    backendReachable = _reachability.value == BackendReachability.REACHABLE,
-                    hasRetryablePending = false,
-                    message = "No eligible messages ready for cloud sync.",
-                )
-            }
+                val bodyJson = JSONObject().apply { put("messages", messagesArray) }.toString()
+                val url = "${AegisPreferences.getBackendUrl()}/sync/batch/"
+                val req = Request.Builder()
+                    .url(url)
+                    .withAuthHeader()
+                    .post(bodyJson.toRequestBody(jsonMedia))
+                    .build()
 
-            val bodyJson = JSONObject().apply { put("messages", messagesArray) }.toString()
-            val url = "${AegisPreferences.getBackendUrl()}/sync/batch/"
-            val req = Request.Builder()
-                .url(url)
-                .withAuthHeader()
-                .post(bodyJson.toRequestBody(jsonMedia))
-                .build()
-
-            return@withContext try {
-                http.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) {
-                        _reachability.value = BackendReachability.UNREACHABLE
-                        val anyRetryable = markBatchFailure(
-                            dao = dao,
-                            items = validPending,
-                            errorMsg = "Backend returned HTTP ${resp.code}",
-                            nowMs = nowMs,
-                        )
-                        return@use SyncBatchOutcome(
-                            syncedCount = 0,
-                            backendReachable = false,
-                            hasRetryablePending = anyRetryable,
-                            message = "Backend unreachable or rejected batch (HTTP ${resp.code}); queued for cloud retry.",
-                        )
-                    }
-
-                    _reachability.value = BackendReachability.REACHABLE
-                    val root = JSONObject(resp.body?.string() ?: "{}")
-                    val results = root.optJSONArray("results") ?: JSONArray()
-                    val acceptedAt = Instant.now().toString()
-                    var syncedCount = 0
-                    var retryableRemaining = false
-
-                    for (i in 0 until results.length()) {
-                        val r = results.getJSONObject(i)
-                        val msgId = r.getString("message_id")
-                        val procStatus = r.optString("processing_status")
-                        val incId = if (r.isNull("incident_id")) null else r.optString("incident_id")
-                        if (procStatus == "ACCEPTED" || procStatus == "DUPLICATE") {
-                            dao.updateDeliveryStatus(
-                                messageId = msgId,
-                                status = DeliveryStatus.SYNCED_SERVER,
-                                incidentId = incId,
-                                error = null,
-                                serverAcceptedAtUtc = acceptedAt,
-                                nextRetryEpochMs = null,
+                return@withLock try {
+                    http.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) {
+                            _reachability.value = when {
+                                resp.code == 401 -> BackendReachability.AUTH_EXPIRED
+                                resp.code in 502..504 -> BackendReachability.WAKING_UP
+                                resp.code in 400..499 -> BackendReachability.REQUEST_REJECTED
+                                else -> BackendReachability.UNREACHABLE
+                            }
+                            val anyRetryable = markBatchFailure(
+                                dao = dao,
+                                items = validPending,
+                                errorMsg = "Backend returned HTTP ${resp.code}",
+                                nowMs = nowMs,
                             )
-                            dao.markServerAcked(msgId)
-                            syncedCount++
-                        } else {
-                            val current = dao.getMessageById(msgId)
-                            val nextAttempt = (current?.retryCount ?: 0) + 1
-                            val (status, nextDelayMs) = nextCloudRetryState(nextAttempt)
-                            if (status != DeliveryStatus.DELIVERY_FAILED) retryableRemaining = true
-                            dao.recordRetryFailure(
-                                messageId = msgId,
-                                status = status,
-                                error = r.optString("errors", "Backend validation failed"),
-                                nextRetryEpochMs = nextDelayMs?.let { nowMs + it },
-                                attemptAt = nowMs,
+                            return@use SyncBatchOutcome(
+                                syncedCount = 0,
+                                backendReachable = false,
+                                hasRetryablePending = anyRetryable,
+                                message = "Backend temporarily unavailable (HTTP ${resp.code}); queued for automatic retry.",
                             )
                         }
-                    }
 
-                    emitLiveTelemetry(
-                        eventType = "GATEWAY_BATCH_SYNC",
-                        detail = "Synced $syncedCount/${validPending.size} offline message(s) to Django backend.",
-                        internetOnline = true,
+                        _reachability.value = BackendReachability.REACHABLE
+                        val root = JSONObject(resp.body?.string() ?: "{}")
+                        val results = root.optJSONArray("results") ?: JSONArray()
+                        val acceptedAt = Instant.now().toString()
+                        var syncedCount = 0
+                        var retryableRemaining = false
+
+                        for (i in 0 until results.length()) {
+                            val r = results.getJSONObject(i)
+                            val msgId = r.getString("message_id")
+                            val procStatus = r.optString("processing_status")
+                            val incId = if (r.isNull("incident_id")) null else r.optString("incident_id")
+                            if (procStatus == "ACCEPTED" || procStatus == "DUPLICATE") {
+                                dao.updateDeliveryStatus(
+                                    messageId = msgId,
+                                    status = DeliveryStatus.SYNCED_SERVER,
+                                    incidentId = incId,
+                                    error = null,
+                                    serverAcceptedAtUtc = acceptedAt,
+                                    nextRetryEpochMs = null,
+                                )
+                                dao.markServerAcked(msgId)
+                                syncedCount++
+                            } else {
+                                val current = dao.getMessageById(msgId)
+                                val nextAttempt = (current?.retryCount ?: 0) + 1
+                                val (status, nextDelayMs) = nextCloudRetryState(nextAttempt)
+                                if (status != DeliveryStatus.DELIVERY_FAILED) retryableRemaining = true
+                                dao.recordRetryFailure(
+                                    messageId = msgId,
+                                    status = status,
+                                    error = r.optString("errors", "Backend validation failed"),
+                                    nextRetryEpochMs = nextDelayMs?.let { nowMs + it },
+                                    attemptAt = nowMs,
+                                )
+                            }
+                        }
+
+                        emitLiveTelemetry(
+                            eventType = "GATEWAY_BATCH_SYNC",
+                            detail = "Synced $syncedCount/${validPending.size} offline message(s) to backend.",
+                            internetOnline = true,
+                        )
+                        SyncBatchOutcome(
+                            syncedCount = syncedCount,
+                            backendReachable = true,
+                            hasRetryablePending = retryableRemaining,
+                            message = "Delivered $syncedCount/${validPending.size} message(s) to server.",
+                        )
+                    }
+                } catch (e: Exception) {
+                    _reachability.value = if (hasActiveInternet()) BackendReachability.WAKING_UP else BackendReachability.NO_INTERNET
+                    val reason = e.message ?: "network timeout"
+                    val anyRetryable = markBatchFailure(
+                        dao = dao,
+                        items = validPending,
+                        errorMsg = "Sync retry scheduled: $reason",
+                        nowMs = nowMs,
                     )
                     SyncBatchOutcome(
-                        syncedCount = syncedCount,
-                        backendReachable = true,
-                        hasRetryablePending = retryableRemaining,
-                        message = "Backend accepted $syncedCount/${validPending.size} message(s).",
+                        syncedCount = 0,
+                        backendReachable = false,
+                        hasRetryablePending = anyRetryable,
+                        message = "Waiting for server response — queued for automatic retry.",
                     )
                 }
-            } catch (e: Exception) {
-                _reachability.value = BackendReachability.UNREACHABLE
-                val reason = e.message ?: "backend unreachable"
-                val anyRetryable = markBatchFailure(
-                    dao = dao,
-                    items = validPending,
-                    errorMsg = "Backend unreachable: $reason",
-                    nowMs = nowMs,
-                )
-                SyncBatchOutcome(
-                    syncedCount = 0,
-                    backendReachable = false,
-                    hasRetryablePending = anyRetryable,
-                    message = "Backend unreachable ($reason) — retained as QUEUED_FOR_CLOUD.",
-                )
             }
         }
 
@@ -893,6 +968,7 @@ class BackendSyncClient(private val context: Context) {
     }
 
     companion object {
+        private val syncMutex = Mutex()
         const val MAX_CLOUD_RETRIES = 5
         private val CLOUD_BACKOFF_MS = longArrayOf(
             30_000L,

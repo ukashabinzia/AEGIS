@@ -60,15 +60,24 @@ def refresh_open_meteo_observation(
 
     url = (
         "https://api.open-meteo.com/v1/forecast"
-        f"?latitude={latitude}&longitude={longitude}"
+        f"?latitude={latitude:.4f}&longitude={longitude:.4f}"
         "&current=temperature_2m,rain,precipitation,wind_speed_10m"
         "&hourly=precipitation&forecast_days=1&timezone=UTC"
     )
     req = urllib.request.Request(
-        url, headers={"User-Agent": "AEGIS-Emergency-Platform/0.2"}
+        url, headers={"User-Agent": "AEGIS-Emergency-Platform/1.0"}
     )
-    with urllib.request.urlopen(req, timeout=8) as resp:
-        payload = json.loads(resp.read().decode("utf-8"))
+    payload = None
+    last_error = None
+    for _attempt in range(2):
+        try:
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+                break
+        except Exception as exc:
+            last_error = exc
+    if payload is None:
+        raise RuntimeError(f"Open-Meteo request failed: {last_error}")
 
     current = payload.get("current", {})
     hourly = payload.get("hourly", {})

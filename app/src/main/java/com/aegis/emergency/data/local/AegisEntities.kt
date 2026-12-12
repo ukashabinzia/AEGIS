@@ -9,6 +9,7 @@ object DeliveryStatus {
     const val PEER_RECEIVED = "PEER_RECEIVED"
     const val ACK_RECEIVED = "ACK_RECEIVED"
     const val QUEUED_FOR_CLOUD = "QUEUED_FOR_CLOUD"
+    const val SYNCING_SERVER = "SYNCING_SERVER"
     const val RETRY_PENDING = "RETRY_PENDING"
     const val SYNCED_SERVER = "SYNCED_SERVER"
     const val DELIVERY_FAILED = "DELIVERY_FAILED"

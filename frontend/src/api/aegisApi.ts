@@ -166,10 +166,14 @@ export const aegisApi = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  rejectRecommendation: (id: string, payload: { review_notes: string }) =>
+  rejectRecommendation: (
+    id: string,
+    payload: { review_notes: string; reject_incident?: boolean }
+  ) =>
     apiRequest<{
       detail: string;
       recommendation: RescueRecommendationItem;
+      incident_status?: IncidentStatus;
     }>(`/recommendations/${id}/reject/`, {
       method: "POST",
       body: JSON.stringify(payload),
@@ -196,6 +200,8 @@ export const aegisApi = {
     apiRequest<{
       attribution: string;
       classification: string;
+      provider_status?: string;
+      degraded_message?: string;
       count: number;
       results: WeatherObservationItem[];
     }>("/monitoring/weather/"),

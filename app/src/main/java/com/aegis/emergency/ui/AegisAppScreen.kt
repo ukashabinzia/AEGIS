@@ -177,6 +177,9 @@ fun AegisAppScreen(
     val meshRunning by nearbyManager.isRunning.collectAsState()
     val fgServiceRunning by AegisMeshForegroundService.serviceRunning.collectAsState()
     val meshStatus by nearbyManager.statusText.collectAsState()
+    val advertisingActive by nearbyManager.advertisingActive.collectAsState()
+    val discoveryActive by nearbyManager.discoveryActive.collectAsState()
+    val p2pDiagnostics by nearbyManager.diagnostics.collectAsState()
     val peers by nearbyManager.peers.collectAsState()
     val internetOnline by nearbyManager.internetOnline.collectAsState()
     val backendReachability by BackendSyncClient.reachability.collectAsState()
@@ -216,6 +219,24 @@ fun AegisAppScreen(
                 add(Manifest.permission.POST_NOTIFICATIONS)
             }
         }.toTypedArray()
+    }
+
+    fun hasNearbyRadioPermissions(): Boolean {
+        val radioPerms = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                add(Manifest.permission.BLUETOOTH_SCAN)
+                add(Manifest.permission.BLUETOOTH_ADVERTISE)
+                add(Manifest.permission.BLUETOOTH_CONNECT)
+            } else {
+                add(Manifest.permission.ACCESS_FINE_LOCATION)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                add(Manifest.permission.NEARBY_WIFI_DEVICES)
+            }
+        }
+        return radioPerms.all { perm ->
+            ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED
+        }
     }
 
     fun hasAllCorePermissions(): Boolean {
@@ -271,22 +292,23 @@ fun AegisAppScreen(
     val permLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
-        permissionsMissing = !hasAllCorePermissions()
+        permissionsMissing = !hasNearbyRadioPermissions()
         captureLiveGps()
-        if (AegisPreferences.isAutoMeshEnabled(context)) {
+        if (hasNearbyRadioPermissions() && AegisPreferences.isAutoMeshEnabled(context)) {
             AegisMeshForegroundService.start(context)
         }
     }
 
-    // Automatic P2P & GPS initialization on launch whenever permissions are already granted
+    // Automatic P2P & GPS initialization on launch whenever Nearby radio permissions are granted
     LaunchedEffect(user.userId) {
-        val allGranted = hasAllCorePermissions()
-        permissionsMissing = !allGranted
+        val radioReady = hasNearbyRadioPermissions()
+        permissionsMissing = !radioReady
         captureLiveGps()
-        if (allGranted && AegisPreferences.isAutoMeshEnabled(context) && !fgServiceRunning) {
+        if (radioReady && AegisPreferences.isAutoMeshEnabled(context) && !fgServiceRunning) {
             AegisMeshForegroundService.start(context)
         }
         if (syncClient.hasActiveInternet()) {
+            syncClient.probeBackendHealth()
             syncClient.bootstrapDeviceCryptoIdentity()
             syncClient.syncPendingBatch(manualTrigger = false)
             syncClient.fetchAndStoreActiveAlerts()
@@ -720,7 +742,7 @@ fun AegisAppScreen(
                     }
                 }
 
-                // 3. MY REPORTS SCREEN
+                // 3. MY REPORTS SCREEN (Automatic Sync — no manual Sync button needed)
                 2 -> {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -728,18 +750,10 @@ fun AegisAppScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text("My Reports", color = MainText, fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                        OutlinedButton(
-                            onClick = {
-                                scope.launch {
-                                    val outcome = syncClient.syncPendingBatch(manualTrigger = true)
-                                    val fetched = syncClient.fetchMySubmittedReports()
-                                    feedbackBanner = true to "${outcome.message} Loaded $fetched server report(s)."
-                                }
-                            },
-                            shape = RoundedCornerShape(10.dp),
-                        ) {
-                            Text("Sync Now", color = MainText, fontSize = 12.sp)
-                        }
+                        StatusPill(
+                            text = if (internetOnline) "Auto-Sync On" else "Waiting for connection",
+                            color = if (internetOnline) SuccessGreen else WarningAmber,
+                        )
                     }
 
                     val pendingLocal = outbox.filter {
@@ -799,10 +813,11 @@ fun AegisAppScreen(
                     }
                 }
 
-                // 4. PROFILE & SETTINGS SCREEN
+                // 4. PROFILE & SETTINGS SCREEN (Clean Citizen UI — no raw keys or Refresh Keys button)
                 3 -> {
-                    val keyFp = remember { DeviceIdentityCrypto.getKeyFingerprintShort() }
-                    val rsaKeyId = remember { AegisPreferences.getBackendRsaKeyId(context) }
+                    val e2eReady = remember(internetOnline) {
+                        AegisPreferences.getBackendRsaPublicKeySpki(context).isNotBlank()
+                    }
                     val pm = context.getSystemService(android.content.Context.POWER_SERVICE) as PowerManager
                     val ignoringBatteryOpt = pm.isIgnoringBatteryOptimizations(context.packageName)
 
@@ -823,7 +838,7 @@ fun AegisAppScreen(
                             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Text("Citizen Account", color = SecondaryText, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                                 Text(user.fullName, color = MainText, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                                Text("@${user.username} · Role: ${user.role}", color = SecondaryText, fontSize = 12.sp)
+                                Text("@${user.username}", color = SecondaryText, fontSize = 12.sp)
                                 Spacer(Modifier.height(6.dp))
                                 OutlinedButton(
                                     onClick = {
@@ -840,7 +855,7 @@ fun AegisAppScreen(
                             }
                         }
 
-                        // Device Cryptographic Identity Card
+                        // Simple Citizen-Friendly Protection Status (no raw keys/fingerprints)
                         Card(
                             colors = CardDefaults.cardColors(containerColor = CardSurface),
                             shape = RoundedCornerShape(14.dp),
@@ -854,23 +869,16 @@ fun AegisAppScreen(
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    Text("End-to-End Security", color = MainText, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                    Text("Message Protection", color = MainText, fontWeight = FontWeight.Bold, fontSize = 14.sp)
                                     StatusPill(
-                                        text = if (rsaKeyId.isNotBlank()) "E2E ACTIVE" else "SYNC KEYS",
-                                        color = if (rsaKeyId.isNotBlank()) SuccessGreen else WarningAmber,
+                                        text = if (e2eReady) "Secure · Verified" else "Waiting for connection",
+                                        color = if (e2eReady) SuccessGreen else WarningAmber,
                                     )
                                 }
-                                Text("Device Signing Key (AndroidKeyStore ECDSA P-256):", color = SecondaryText, fontSize = 11.sp)
-                                Text(keyFp, color = MainText, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                                 Text(
-                                    "Backend Encryption Key: ${rsaKeyId.ifBlank { "Will sync automatically when online" }}",
+                                    "Your emergency messages are protected end-to-end automatically. Nearby relay devices cannot read your message or alter your identity.",
                                     color = SecondaryText,
-                                    fontSize = 11.sp,
-                                )
-                                Text(
-                                    "Alerts are verified offline using a pinned ECDSA P-256 public key. Outgoing SOS messages are RSA-3072 + AES-256-GCM encrypted and signed so intermediate relay phones cannot read or alter them.",
-                                    color = SecondaryText,
-                                    fontSize = 11.sp,
+                                    fontSize = 12.sp,
                                 )
                             }
                         }
@@ -884,9 +892,9 @@ fun AegisAppScreen(
                                 .border(1.dp, SubtleBorder, RoundedCornerShape(14.dp)),
                         ) {
                             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text("Background Reliability Setup", color = MainText, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                Text("Offline Relay Setup", color = MainText, fontWeight = FontWeight.Bold, fontSize = 14.sp)
                                 Text(
-                                    "Android may pause background scanning in battery-saver mode. Granting permissions and excluding AEGIS from battery optimization improves offline relay reliability.",
+                                    "Keep Bluetooth and Wi-Fi enabled and allow unrestricted battery usage so AEGIS can relay messages automatically when networks fail.",
                                     color = SecondaryText,
                                     fontSize = 11.sp,
                                 )
@@ -926,7 +934,7 @@ fun AegisAppScreen(
                             }
                         }
 
-                        // Separate Collapsible Network Diagnostics (kept out of normal citizen screens)
+                        // Gated Developer Diagnostics (no keys, no secrets, no other citizen names)
                         Card(
                             colors = CardDefaults.cardColors(containerColor = CardSurface),
                             shape = RoundedCornerShape(14.dp),
@@ -942,43 +950,40 @@ fun AegisAppScreen(
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    Text("Advanced Network Diagnostics", color = SecondaryText, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                                    Text("Developer Diagnostics", color = SecondaryText, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
                                     Text(if (showAdvancedDiagnostics) "Hide" else "Show", color = InfoBlue, fontSize = 12.sp)
                                 }
                                 if (showAdvancedDiagnostics) {
-                                    Text("Device ID: $deviceId", color = SecondaryText, fontSize = 11.sp)
-                                    Text("Backend API: ${AegisPreferences.getBackendUrl()}", color = SecondaryText, fontSize = 11.sp)
-                                    Text("API Reachability: ${backendReachability.name}", color = SecondaryText, fontSize = 11.sp)
-                                    Text("Foreground Relay Service: ${if (fgServiceRunning) "ACTIVE" else "IDLE"}", color = SecondaryText, fontSize = 11.sp)
-                                    Text("Connected Anonymous Relay Peers: ${peers.values.count { it.connected }}", color = SecondaryText, fontSize = 11.sp)
-                                    Text("Status: $meshStatus", color = SecondaryText, fontSize = 11.sp)
-                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        OutlinedButton(
-                                            onClick = {
-                                                if (fgServiceRunning || meshRunning) {
-                                                    AegisMeshForegroundService.stop(context)
-                                                } else {
-                                                    permLauncher.launch(requiredPermissions)
-                                                }
-                                            },
-                                            modifier = Modifier.weight(1f),
-                                        ) {
+                                    val reachLabel = when (backendReachability) {
+                                        BackendReachability.NO_INTERNET -> "No internet connectivity"
+                                        BackendReachability.WAKING_UP -> "Backend waking from cold start"
+                                        BackendReachability.REACHABLE -> "Backend reachable"
+                                        BackendReachability.AUTH_EXPIRED -> "Authentication expired"
+                                        BackendReachability.REQUEST_REJECTED -> "Request rejected by backend"
+                                        BackendReachability.UNREACHABLE -> "Backend unreachable"
+                                        BackendReachability.UNKNOWN -> "Not probed yet"
+                                    }
+                                    Text("Server Status: $reachLabel", color = MainText, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                                    Text(
+                                        "P2P Radio: Service=${if (fgServiceRunning) "ON" else "OFF"} · Adv=${if (advertisingActive) "ON" else "OFF"} · Disc=${if (discoveryActive) "ON" else "OFF"}",
+                                        color = SecondaryText,
+                                        fontSize = 11.sp,
+                                    )
+                                    Text("Connected Anonymous Peers: ${peers.values.count { it.connected }} · $meshStatus", color = SecondaryText, fontSize = 11.sp)
+                                    OutlinedButton(
+                                        onClick = { scope.launch { syncClient.probeBackendHealth() } },
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text("Check Server Health", color = MainText, fontSize = 11.sp)
+                                    }
+                                    if (p2pDiagnostics.isNotEmpty()) {
+                                        Text("Recent P2P Events (ADB tag: AEGIS_P2P):", color = MainText, fontWeight = FontWeight.SemiBold, fontSize = 11.sp)
+                                        p2pDiagnostics.take(8).forEach { ev ->
                                             Text(
-                                                if (fgServiceRunning || meshRunning) "Pause Relay" else "Resume Relay",
-                                                color = MainText,
-                                                fontSize = 11.sp,
+                                                "${ev.timestampUtc.takeLast(8)} [${ev.stage}] ${ev.detail}",
+                                                color = SecondaryText,
+                                                fontSize = 10.sp,
                                             )
-                                        }
-                                        OutlinedButton(
-                                            onClick = {
-                                                scope.launch {
-                                                    syncClient.bootstrapDeviceCryptoIdentity()
-                                                    feedbackBanner = true to "Refreshed device cryptographic keys."
-                                                }
-                                            },
-                                            modifier = Modifier.weight(1f),
-                                        ) {
-                                            Text("Refresh Keys", color = MainText, fontSize = 11.sp)
                                         }
                                     }
                                 }
@@ -1353,8 +1358,9 @@ private fun PendingSubmissionCard(item: OutboxMessageEntity) {
         DeliveryStatus.SAVED_LOCAL -> "Saved Locally"
         DeliveryStatus.SEARCHING_FOR_PEERS -> "Searching Relay"
         DeliveryStatus.PEER_RECEIVED, DeliveryStatus.ACK_RECEIVED -> "Peer Received"
-        DeliveryStatus.QUEUED_FOR_CLOUD, DeliveryStatus.RETRY_PENDING -> "Queued for Cloud"
-        DeliveryStatus.SYNCED_SERVER -> "Backend Accepted"
+        DeliveryStatus.QUEUED_FOR_CLOUD, DeliveryStatus.RETRY_PENDING -> "Waiting for connection"
+        DeliveryStatus.SYNCING_SERVER -> "Syncing to server"
+        DeliveryStatus.SYNCED_SERVER -> "Delivered to server"
         DeliveryStatus.DELIVERY_FAILED -> "Retry Needed"
         DeliveryStatus.EXPIRED -> "Expired"
         else -> item.deliveryStatus

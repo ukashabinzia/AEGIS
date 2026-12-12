@@ -143,14 +143,38 @@ class NetworkTelemetrySerializer(serializers.ModelSerializer):
 
 
 class WeatherMonitoringView(APIView):
-    """GET /api/v1/monitoring/weather/ — returns stored Open-Meteo observations (forecast risk only)."""
+    """GET /api/v1/monitoring/weather/ — returns cached or freshly fetched Open-Meteo observations."""
 
     def get(self, request):
+        provider_status = "CACHED"
+        degraded_message = ""
+        latest = WeatherObservation.objects.order_by("-fetched_at").first()
+        is_stale = (
+            latest is None
+            or (timezone.now() - latest.fetched_at) >= timedelta(minutes=30)
+        )
+        if is_stale and request.query_params.get("skip_auto_refresh") != "1":
+            try:
+                _, mode = refresh_open_meteo_observation()
+                provider_status = "LIVE" if mode == "fetched_live" else "CACHED"
+            except Exception:
+                provider_status = "DEGRADED_CACHED" if latest is not None else "UNAVAILABLE"
+                degraded_message = (
+                    "Weather provider (Open-Meteo) is temporarily unreachable. "
+                    + (
+                        "Showing last cached observation."
+                        if latest is not None
+                        else "No weather data is currently available."
+                    )
+                )
+
         obs = WeatherObservation.objects.order_by("-observed_at")[:12]
         return Response(
             {
                 "attribution": OPEN_METEO_ATTRIBUTION,
                 "classification": "FORECAST_RISK",
+                "provider_status": provider_status,
+                "degraded_message": degraded_message,
                 "count": len(obs),
                 "results": WeatherObservationSerializer(obs, many=True).data,
             },

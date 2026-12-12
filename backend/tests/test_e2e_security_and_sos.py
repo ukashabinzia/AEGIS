@@ -400,3 +400,23 @@ class E2ESecurityAndSosPriorityTests(APITestCase):
         hist = IncidentStatusHistory.objects.filter(incident_id=sos_data["id"]).first()
         self.assertIn("CRITICAL -> HIGH", hist.reason)
         self.assertEqual(hist.changed_by, self.admin.username)
+
+        # Rejecting a pending recommendation transitions incident to REJECTED (inactive, preserved in DB)
+        from incidents.models import RescueRecommendation
+        rec = RescueRecommendation.objects.filter(incident_id=normal_data["id"]).first()
+        self.assertIsNotNone(rec)
+        rej = self.client.post(
+            f"/api/v1/recommendations/{rec.id}/reject/",
+            {"review_notes": "Duplicate / invalid field report.", "reject_incident": True},
+            format="json",
+        )
+        self.assertEqual(rej.status_code, 200)
+        self.assertEqual(rej.json()["incident_status"], "REJECTED")
+        inc_after = Incident.objects.get(pk=normal_data["id"])
+        self.assertEqual(inc_after.status, Incident.Status.REJECTED)
+        self.assertFalse(inc_after.is_active)
+
+        # Weather endpoint returns explicit provider_status
+        wx = self.client.get("/api/v1/monitoring/weather/?skip_auto_refresh=1")
+        self.assertEqual(wx.status_code, 200)
+        self.assertIn("provider_status", wx.json())

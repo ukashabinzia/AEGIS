@@ -60,6 +60,8 @@ export function IncidentMap({
   const visibleIncidents = incidents.filter(
     (i) =>
       hasValidCoords(i.latitude, i.longitude) &&
+      i.status !== "REJECTED" &&
+      i.status !== "FALSE_ALARM" &&
       (showResolved || i.is_active)
   );
   const activeAssignedCount = visibleIncidents.filter((i) => i.active_assignment).length;

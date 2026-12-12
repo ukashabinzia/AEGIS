@@ -14,6 +14,7 @@ const STATUS_STYLES: Record<IncidentStatus, string> = {
   IN_PROGRESS: "bg-orange-500/15 text-orange-300 border-orange-500/35",
   RESOLVED: "bg-emerald-500/15 text-emerald-300 border-emerald-500/35",
   FALSE_ALARM: "bg-slate-500/15 text-slate-300 border-slate-500/35",
+  REJECTED: "bg-red-500/15 text-red-300 border-red-500/35",
 };
 
 const TEAM_AVAIL_STYLES: Record<TeamAvailability, string> = {

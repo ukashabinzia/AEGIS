@@ -5,6 +5,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.util.Log
 import com.aegis.emergency.crypto.DeviceIdentityCrypto
 import com.aegis.emergency.data.local.AegisDatabase
 import com.aegis.emergency.data.local.AlertDeliveryStatus
@@ -44,6 +45,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.nio.charset.StandardCharsets
+import java.time.Instant
 import java.util.concurrent.ConcurrentHashMap
 
 data class PeerState(
@@ -52,25 +54,26 @@ data class PeerState(
     val connected: Boolean,
 )
 
+data class MeshDiagnosticEvent(
+    val timestampUtc: String,
+    val stage: String,
+    val detail: String,
+)
+
 /**
- * Genuine Google Nearby Connections (Strategy.P2P_CLUSTER) manager implementing the
- * shared AEGIS-DTN-1.0 Dynamic Gateway-First Routing Policy with bounded retry/backoff:
+ * Genuine Google Nearby Connections (Strategy.P2P_CLUSTER) manager implementing
+ * automatic offline-first P2P relay and Dynamic Gateway-First Routing.
  *
- *  - Discovery Retry Policy (battery-conscious):
- *      Restarts/refreshes discovery when pending unsynced messages exist and no peer is
- *      connected, backing off 20s -> 40s -> 60s -> 120s (capped at 120s).
- *  - Peer Delivery & ACK Timeout Policy:
- *      A message is NEVER marked delivered merely because sendPayload() was invoked.
- *      A genuine RELAY_ACK from the receiving peer is required within 15 seconds.
- *      Failed/un-acked transmissions retry with bounded backoff:
- *      15s -> 30s -> 60s -> 120s -> 240s -> 300s (max 6 automatic peer retries).
- *      Messages exceeding the cap transition to DELIVERY_FAILED and are NEVER discarded.
- *  - Dynamic Gateway-First Routing:
- *      On receiving an ENVELOPE, persist locally (PEER_RECEIVED) and emit RELAY_ACK.
- *      If internet is validated, attempt backend cloud sync first; if accepted
- *      (SYNCED_SERVER), halt further peer forwarding. If offline or backend unreachable,
- *      retain as QUEUED_FOR_CLOUD / RETRY_PENDING, enqueue WorkManager, and fall back to
- *      forwarding to other connected unseen peers while hopCount < ttlHops.
+ * Key reliability fixes:
+ * - Deterministic connection tie-breaker prevents simultaneous mutual requestConnection()
+ *   collisions in P2P_CLUSTER when two phones discover each other simultaneously.
+ * - Tracks advertisingActive and discoveryActive independently so a partial radio failure
+ *   automatically recovers without being masked by the other half.
+ * - Preserves peerName immediately in onConnectionInitiated so inbound connections track
+ *   peer identity cleanly for hop-loop prevention.
+ * - Zero dependency on internet, DNS, Render, or Neon for local P2P discovery & relay.
+ * - Emits structured developer-only diagnostics to Logcat (tag: AEGIS_P2P) and a bounded
+ *   40-entry ring buffer without ever logging keys, secrets, or sensitive payloads.
  */
 class NearbyRelayManager private constructor(private val context: Context) {
     private val serviceId = "com.aegis.emergency.dtn.v1"
@@ -80,10 +83,17 @@ class NearbyRelayManager private constructor(private val context: Context) {
         context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val localDeviceId = AegisPreferences.getOrCreateDeviceId(context)
+    private val localEndpointName = "AEGIS:$localDeviceId"
     private val syncClient = BackendSyncClient(context)
 
     private val _isRunning = MutableStateFlow(false)
     val isRunning: StateFlow<Boolean> = _isRunning
+
+    private val _advertisingActive = MutableStateFlow(false)
+    val advertisingActive: StateFlow<Boolean> = _advertisingActive
+
+    private val _discoveryActive = MutableStateFlow(false)
+    val discoveryActive: StateFlow<Boolean> = _discoveryActive
 
     private val _statusText = MutableStateFlow("Nearby P2P radio idle")
     val statusText: StateFlow<String> = _statusText
@@ -94,12 +104,31 @@ class NearbyRelayManager private constructor(private val context: Context) {
     private val _internetOnline = MutableStateFlow(syncClient.hasActiveInternet())
     val internetOnline: StateFlow<Boolean> = _internetOnline
 
+    private val _diagnostics = MutableStateFlow<List<MeshDiagnosticEvent>>(emptyList())
+    val diagnostics: StateFlow<List<MeshDiagnosticEvent>> = _diagnostics
+
     private val inFlightAckJobs = ConcurrentHashMap<String, Job>()
+    private val connectingEndpoints = ConcurrentHashMap<String, Long>()
+    private val fallbackConnectJobs = ConcurrentHashMap<String, Job>()
     private var retrySchedulerJob: Job? = null
     private var discoveryBackoffIndex = 0
     private var lastDiscoveryRefreshMs = 0L
     private var networkCallbackRegistered = false
     private var wasOnline = syncClient.hasActiveInternet()
+
+    private fun recordDiag(stage: String, detail: String) {
+        try {
+            Log.d(LOG_TAG, "[$stage] $detail")
+        } catch (_: Throwable) {
+            // Safe on JVM unit tests where android.util.Log is unmocked
+        }
+        val ev = MeshDiagnosticEvent(
+            timestampUtc = Instant.now().toString().take(19),
+            stage = stage,
+            detail = detail,
+        )
+        _diagnostics.value = (listOf(ev) + _diagnostics.value).take(MAX_DIAG_ENTRIES)
+    }
 
     private val gatewayNetworkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
@@ -109,10 +138,15 @@ class NearbyRelayManager private constructor(private val context: Context) {
             _internetOnline.value = validated
             if (validated && !wasOnline) {
                 wasOnline = true
+                recordDiag("INTERNET_RESTORED", "Validated internet detected; triggering automatic gateway sync.")
                 scope.launch {
                     val dao = AegisDatabase.getInstance(context).aegisDao()
                     dao.rearmFailedForCloudRetry()
                     val outcome = syncClient.syncPendingBatch(manualTrigger = false)
+                    recordDiag(
+                        if (outcome.syncedCount > 0 || outcome.backendReachable) "BACKEND_SYNC_OK" else "BACKEND_SYNC_FAIL",
+                        outcome.message,
+                    )
                     val fetchedAlerts = syncClient.fetchAndStoreActiveAlerts()
                     if (fetchedAlerts > 0) {
                         forwardActiveAlertsToConnectedPeers()
@@ -123,7 +157,7 @@ class NearbyRelayManager private constructor(private val context: Context) {
                     } else if (!outcome.backendReachable && outcome.hasRetryablePending) {
                         SyncWorker.enqueueWhenOnline(context, replaceExisting = true)
                         _statusText.value =
-                            "Internet restored but backend unreachable — retained as QUEUED_FOR_CLOUD"
+                            "Internet restored — queued for background cloud retry"
                     }
                 }
             } else if (!validated) {
@@ -135,6 +169,9 @@ class NearbyRelayManager private constructor(private val context: Context) {
             val stillOnline = syncClient.hasActiveInternet()
             _internetOnline.value = stillOnline
             wasOnline = stillOnline
+            if (!stillOnline) {
+                recordDiag("INTERNET_LOST", "Switched to offline P2P relay mode.")
+            }
         }
     }
 
@@ -159,6 +196,7 @@ class NearbyRelayManager private constructor(private val context: Context) {
         override fun onPayloadReceived(endpointId: String, payload: Payload) {
             val bytes = payload.asBytes() ?: return
             val raw = String(bytes, StandardCharsets.UTF_8)
+            recordDiag("PAYLOAD_RECEIVED", "Received ${bytes.size} bytes from endpoint $endpointId")
             scope.launch { handleIncomingWireFrame(endpointId, raw) }
         }
 
@@ -169,16 +207,41 @@ class NearbyRelayManager private constructor(private val context: Context) {
 
     private val connectionLifecycleCallback = object : ConnectionLifecycleCallback() {
         override fun onConnectionInitiated(endpointId: String, info: ConnectionInfo) {
+            fallbackConnectJobs.remove(endpointId)?.cancel()
+            recordDiag("CONNECTION_INITIATED", "Endpoint $endpointId (${info.endpointName}, incoming=${info.isIncomingConnection})")
             if (info.endpointName.startsWith("AEGIS:")) {
+                // Record peerName immediately so inbound connections preserve real peer device ID
+                val existing = _peers.value[endpointId]
+                _peers.value = _peers.value + (
+                    endpointId to PeerState(
+                        endpointId = endpointId,
+                        peerName = info.endpointName,
+                        connected = existing?.connected == true,
+                    )
+                )
+                connectingEndpoints[endpointId] = System.currentTimeMillis()
                 connectionsClient.acceptConnection(endpointId, payloadCallback)
-                _statusText.value = "Authenticating peer ${info.endpointName}..."
+                    .addOnSuccessListener {
+                        recordDiag("CONNECTION_ACCEPTED", "Accepted Nearby connection with $endpointId")
+                    }
+                    .addOnFailureListener { e ->
+                        connectingEndpoints.remove(endpointId)
+                        recordDiag("CONNECTION_FAILED", "acceptConnection failed for $endpointId: ${e.message}")
+                    }
+                _statusText.value = "Connecting to nearby AEGIS relay..."
             } else {
+                recordDiag("CONNECTION_REJECTED", "Rejected non-AEGIS endpoint $endpointId")
                 connectionsClient.rejectConnection(endpointId)
             }
         }
 
         override fun onConnectionResult(endpointId: String, result: ConnectionResolution) {
-            if (result.status.statusCode == ConnectionsStatusCodes.STATUS_OK) {
+            connectingEndpoints.remove(endpointId)
+            fallbackConnectJobs.remove(endpointId)?.cancel()
+            val code = result.status.statusCode
+            if (code == ConnectionsStatusCodes.STATUS_OK ||
+                code == ConnectionsStatusCodes.STATUS_ALREADY_CONNECTED_TO_ENDPOINT
+            ) {
                 discoveryBackoffIndex = 0
                 val existing = _peers.value[endpointId]
                 _peers.value = _peers.value + (
@@ -188,31 +251,47 @@ class NearbyRelayManager private constructor(private val context: Context) {
                         connected = true,
                     )
                 )
-                _statusText.value =
-                    "Connected to ${existing?.peerName ?: endpointId} (${_peers.value.values.count { it.connected }} active)"
+                val activeCount = _peers.value.values.count { it.connected }
+                recordDiag("CONNECTION_ESTABLISHED", "Connected to $endpointId ($activeCount active peer(s))")
+                _statusText.value = "Nearby relay active ($activeCount peer(s) connected)"
                 scope.launch {
+                    // Always exchange pending offline SOS & signed alerts immediately on link-up
+                    forwardPendingToPeer(endpointId, forceNow = true)
+                    forwardActiveAlertsToPeer(endpointId)
+                    // If this phone also has internet, act as a gateway without blocking P2P
                     if (syncClient.hasActiveInternet()) {
                         syncClient.syncPendingBatch(manualTrigger = false)
                         syncClient.fetchAndStoreActiveAlerts()
                     }
-                    forwardPendingToPeer(endpointId, forceNow = true)
-                    forwardActiveAlertsToPeer(endpointId)
                 }
             } else {
-                _statusText.value = "Peer connection failed (code ${result.status.statusCode})"
+                recordDiag("CONNECTION_FAILED", "Connection failed for $endpointId (statusCode=$code)")
+                _statusText.value = "Nearby peer retry pending (code $code)"
+                // Re-arm discovery cleanly after a failed handshake
+                if (_isRunning.value) {
+                    scope.launch {
+                        delay(2_500L)
+                        if (_isRunning.value && _peers.value.values.none { it.connected }) {
+                            refreshDiscoveryCleanly()
+                        }
+                    }
+                }
             }
         }
 
         override fun onDisconnected(endpointId: String) {
+            connectingEndpoints.remove(endpointId)
+            fallbackConnectJobs.remove(endpointId)?.cancel()
             _peers.value = _peers.value - endpointId
-            _statusText.value = "Nearby peer disconnected (${_peers.value.values.count { it.connected }} active)"
-            // Automatically re-arm discovery to reconnect or find alternative nearby peers
+            val activeCount = _peers.value.values.count { it.connected }
+            recordDiag("PEER_DISCONNECTED", "Endpoint $endpointId disconnected ($activeCount remaining)")
+            _statusText.value = "Nearby relay active ($activeCount peer(s) connected)"
             if (_isRunning.value) {
                 discoveryBackoffIndex = 0
                 scope.launch {
                     delay(2_000L)
                     if (_isRunning.value) {
-                        startAdvertisingAndDiscovery(isRefresh = true)
+                        refreshDiscoveryCleanly()
                     }
                 }
             }
@@ -222,84 +301,167 @@ class NearbyRelayManager private constructor(private val context: Context) {
     private val discoveryCallback = object : EndpointDiscoveryCallback() {
         override fun onEndpointFound(endpointId: String, info: DiscoveredEndpointInfo) {
             if (!info.endpointName.startsWith("AEGIS:")) return
+            if (info.endpointName == localEndpointName) return
+
             discoveryBackoffIndex = 0
+            val alreadyConnectedToPeer = _peers.value.values.any {
+                it.connected && (it.endpointId == endpointId || it.peerName == info.endpointName)
+            }
+            if (alreadyConnectedToPeer) return
+
+            val existingAttemptMs = connectingEndpoints[endpointId]
+            if (existingAttemptMs != null && System.currentTimeMillis() - existingAttemptMs < 15_000L) {
+                return
+            }
+
             _peers.value = _peers.value + (
                 endpointId to PeerState(endpointId, info.endpointName, connected = false)
             )
-            _statusText.value = "Discovered ${info.endpointName} — requesting connection..."
-            connectionsClient.requestConnection(
-                "AEGIS:$localDeviceId",
-                endpointId,
-                connectionLifecycleCallback,
-            )
+            recordDiag("ENDPOINT_FOUND", "Discovered AEGIS peer $endpointId")
+
+            // Deterministic tie-breaker to prevent simultaneous mutual requestConnection() collision:
+            // Lexicographically smaller endpointName initiates immediately; larger waits 3s as fallback.
+            if (shouldInitiateImmediately(localEndpointName, info.endpointName)) {
+                initiateConnection(endpointId)
+            } else {
+                fallbackConnectJobs.remove(endpointId)?.cancel()
+                fallbackConnectJobs[endpointId] = scope.launch {
+                    delay(TIE_BREAKER_FALLBACK_MS)
+                    fallbackConnectJobs.remove(endpointId)
+                    val stillUnconnected = _peers.value[endpointId]?.connected != true &&
+                        !connectingEndpoints.containsKey(endpointId)
+                    if (_isRunning.value && stillUnconnected) {
+                        initiateConnection(endpointId)
+                    }
+                }
+            }
         }
 
         override fun onEndpointLost(endpointId: String) {
-            _peers.value = _peers.value - endpointId
+            fallbackConnectJobs.remove(endpointId)?.cancel()
+            connectingEndpoints.remove(endpointId)
+            val existing = _peers.value[endpointId]
+            if (existing?.connected != true) {
+                _peers.value = _peers.value - endpointId
+            }
+        }
+    }
+
+    private fun initiateConnection(endpointId: String) {
+        if (connectingEndpoints.containsKey(endpointId)) return
+        connectingEndpoints[endpointId] = System.currentTimeMillis()
+        _statusText.value = "Connecting to nearby AEGIS relay..."
+        try {
+            connectionsClient.requestConnection(
+                localEndpointName,
+                endpointId,
+                connectionLifecycleCallback,
+            ).addOnFailureListener { e ->
+                connectingEndpoints.remove(endpointId)
+                recordDiag("CONNECTION_FAILED", "requestConnection failed for $endpointId: ${e.message}")
+            }
+        } catch (se: SecurityException) {
+            connectingEndpoints.remove(endpointId)
+            recordDiag("CONNECTION_FAILED", "Missing Nearby permission: ${se.message}")
         }
     }
 
     fun startMeshRadio() {
-        if (_isRunning.value) return
         registerGatewayCallback()
+        if (_isRunning.value && _advertisingActive.value && _discoveryActive.value) return
+        _isRunning.value = true
         discoveryBackoffIndex = 0
-        startAdvertisingAndDiscovery(isRefresh = false)
+        ensureAdvertisingStarted()
+        ensureDiscoveryStarted()
         startRetryLoop()
     }
 
-    private fun startAdvertisingAndDiscovery(isRefresh: Boolean) {
+    private fun ensureAdvertisingStarted() {
+        if (_advertisingActive.value) return
         val advOptions = AdvertisingOptions.Builder().setStrategy(strategy).build()
-        val discOptions = DiscoveryOptions.Builder().setStrategy(strategy).build()
-        lastDiscoveryRefreshMs = System.currentTimeMillis()
-
-        if (!isRefresh) {
+        try {
             connectionsClient
-                .startAdvertising("AEGIS:$localDeviceId", serviceId, connectionLifecycleCallback, advOptions)
+                .startAdvertising(localEndpointName, serviceId, connectionLifecycleCallback, advOptions)
                 .addOnSuccessListener {
+                    _advertisingActive.value = true
                     _isRunning.value = true
-                    _statusText.value = "Advertising & searching for nearby AEGIS peers..."
+                    recordDiag("ADVERTISING_STARTED", "Advertising $serviceId (P2P_CLUSTER)")
+                    _statusText.value = "Nearby relay ready — searching for peers..."
                 }
                 .addOnFailureListener { e ->
-                    _statusText.value = "Advertising unavailable: ${e.message ?: "enable Bluetooth & Wi-Fi"}"
+                    if (e.message?.contains("ALREADY_ADVERTISING", ignoreCase = true) == true) {
+                        _advertisingActive.value = true
+                    } else {
+                        _advertisingActive.value = false
+                        recordDiag("ADVERTISING_FAILED", e.message ?: "Bluetooth/Wi-Fi unavailable")
+                        _statusText.value = "Nearby advertising paused — check Bluetooth & Wi-Fi"
+                    }
                 }
-        } else {
-            connectionsClient.stopDiscovery()
+        } catch (se: SecurityException) {
+            _advertisingActive.value = false
+            recordDiag("ADVERTISING_FAILED", "Permission denied: ${se.message}")
         }
-
-        connectionsClient
-            .startDiscovery(serviceId, discoveryCallback, discOptions)
-            .addOnSuccessListener {
-                _isRunning.value = true
-                if (isRefresh) {
-                    _statusText.value = "Refreshed peer discovery (backoff ${currentDiscoveryIntervalSec()}s)..."
-                }
-            }
-            .addOnFailureListener { e ->
-                _statusText.value = "Discovery retry pending: ${e.message ?: "check Nearby permissions"}"
-            }
     }
 
-    private fun currentDiscoveryIntervalSec(): Long {
-        val idx = discoveryBackoffIndex.coerceIn(0, DISCOVERY_BACKOFF_MS.lastIndex)
-        return DISCOVERY_BACKOFF_MS[idx] / 1000L
+    private fun ensureDiscoveryStarted() {
+        if (_discoveryActive.value) return
+        val discOptions = DiscoveryOptions.Builder().setStrategy(strategy).build()
+        lastDiscoveryRefreshMs = System.currentTimeMillis()
+        try {
+            connectionsClient
+                .startDiscovery(serviceId, discoveryCallback, discOptions)
+                .addOnSuccessListener {
+                    _discoveryActive.value = true
+                    _isRunning.value = true
+                    recordDiag("DISCOVERY_STARTED", "Discovering $serviceId (P2P_CLUSTER)")
+                }
+                .addOnFailureListener { e ->
+                    if (e.message?.contains("ALREADY_DISCOVERING", ignoreCase = true) == true) {
+                        _discoveryActive.value = true
+                    } else {
+                        _discoveryActive.value = false
+                        recordDiag("DISCOVERY_FAILED", e.message ?: "Nearby discovery unavailable")
+                    }
+                }
+        } catch (se: SecurityException) {
+            _discoveryActive.value = false
+            recordDiag("DISCOVERY_FAILED", "Permission denied: ${se.message}")
+        }
+    }
+
+    private suspend fun refreshDiscoveryCleanly() {
+        try {
+            connectionsClient.stopDiscovery()
+        } catch (_: Exception) {
+        }
+        _discoveryActive.value = false
+        delay(400L)
+        if (_isRunning.value) {
+            ensureAdvertisingStarted()
+            ensureDiscoveryStarted()
+        }
     }
 
     private fun startRetryLoop() {
-        retrySchedulerJob?.cancel()
+        if (retrySchedulerJob?.isActive == true) return
         retrySchedulerJob = scope.launch {
             while (isActive) {
                 delay(5_000L)
                 if (!_isRunning.value) continue
 
+                // Automatically heal either half of Nearby radio if it stopped
+                if (!_advertisingActive.value) ensureAdvertisingStarted()
+                if (!_discoveryActive.value) ensureDiscoveryStarted()
+
                 val dao = AegisDatabase.getInstance(context).aegisDao()
                 val pending = dao.getEligibleForPeerRelay()
-                if (pending.isEmpty()) continue
+                val activeAlerts = dao.getActiveAlertsForRelay()
+                if (pending.isEmpty() && activeAlerts.isEmpty()) continue
 
                 val nowMs = System.currentTimeMillis()
                 val connectedIds = _peers.value.values.filter { it.connected }.map { it.endpointId }
 
                 if (connectedIds.isEmpty()) {
-                    // Mark newly saved local messages as actively searching for peers
                     for (item in pending) {
                         if (item.deliveryStatus == DeliveryStatus.SAVED_LOCAL) {
                             dao.updateDeliveryStatus(
@@ -314,13 +476,12 @@ class NearbyRelayManager private constructor(private val context: Context) {
                         discoveryBackoffIndex.coerceIn(0, DISCOVERY_BACKOFF_MS.lastIndex)
                     ]
                     if (nowMs - lastDiscoveryRefreshMs >= waitMs) {
-                        startAdvertisingAndDiscovery(isRefresh = true)
+                        refreshDiscoveryCleanly()
                         if (discoveryBackoffIndex < DISCOVERY_BACKOFF_MS.lastIndex) {
                             discoveryBackoffIndex++
                         }
                     }
                 } else {
-                    // Attempt due peer retries for connected peers
                     connectedIds.forEach { forwardPendingToPeer(it, forceNow = false) }
                 }
             }
@@ -332,18 +493,30 @@ class NearbyRelayManager private constructor(private val context: Context) {
         retrySchedulerJob = null
         inFlightAckJobs.values.forEach { it.cancel() }
         inFlightAckJobs.clear()
-        connectionsClient.stopAdvertising()
-        connectionsClient.stopDiscovery()
-        connectionsClient.stopAllEndpoints()
+        fallbackConnectJobs.values.forEach { it.cancel() }
+        fallbackConnectJobs.clear()
+        connectingEndpoints.clear()
+        try {
+            connectionsClient.stopAdvertising()
+            connectionsClient.stopDiscovery()
+            connectionsClient.stopAllEndpoints()
+        } catch (_: Exception) {
+        }
+        _advertisingActive.value = false
+        _discoveryActive.value = false
         _isRunning.value = false
         _peers.value = emptyMap()
         _statusText.value = "Nearby P2P radio stopped"
+        recordDiag("RADIO_STOPPED", "Stopped advertising, discovery, and peer endpoints.")
     }
 
     fun onNewSosQueued() {
         discoveryBackoffIndex = 0
         if (_isRunning.value) {
             triggerForwardToConnectedPeers()
+            if (_peers.value.values.none { it.connected }) {
+                scope.launch { refreshDiscoveryCleanly() }
+            }
         }
     }
 
@@ -351,17 +524,17 @@ class NearbyRelayManager private constructor(private val context: Context) {
         val connectedIds = _peers.value.values.filter { it.connected }.map { it.endpointId }
         if (connectedIds.isEmpty()) {
             if (_isRunning.value) {
-                _statusText.value = "No peer connected yet — searching for nearby AEGIS devices..."
+                _statusText.value = "No peer connected yet — searching automatically..."
             }
             return
         }
         scope.launch {
-            if (syncClient.hasActiveInternet()) {
-                syncClient.syncPendingBatch(manualTrigger = false)
-            }
             connectedIds.forEach {
                 forwardPendingToPeer(it, forceNow = true)
                 forwardActiveAlertsToPeer(it)
+            }
+            if (syncClient.hasActiveInternet()) {
+                syncClient.syncPendingBatch(manualTrigger = false)
             }
         }
     }
@@ -389,12 +562,13 @@ class NearbyRelayManager private constructor(private val context: Context) {
             val wireBytes = env.toWireJson().toByteArray(StandardCharsets.UTF_8)
             connectionsClient.sendPayload(endpointId, Payload.fromBytes(wireBytes))
             dao.updateAlertStatus(alert.alertId, AlertDeliveryStatus.ALERT_FORWARDED)
+            recordDiag("MESSAGE_FORWARDED", "Forwarded verified alert ${alert.alertId.take(8)} to $endpointId")
             syncClient.postAlertReceipt(
                 alertId = alert.alertId,
                 eventType = AlertDeliveryStatus.ALERT_FORWARDED,
                 hopCount = env.hopCount,
                 viaPeerDeviceId = peerName,
-                detail = "Forwarded ECDSA-verified alert via Nearby Connections to $peerName.",
+                detail = "Forwarded ECDSA-verified alert via Nearby Connections.",
             )
         }
     }
@@ -426,7 +600,6 @@ class NearbyRelayManager private constructor(private val context: Context) {
             dao.recordAttempt(item.messageId, nowMs)
             val wireBytes = env.toWireJson().toByteArray(StandardCharsets.UTF_8)
 
-            // Start ACK timeout watchdog: a message is NOT marked delivered until RELAY_ACK arrives
             val ackWatchdog = scope.launch {
                 delay(ACK_TIMEOUT_MS)
                 inFlightAckJobs.remove(item.messageId)
@@ -439,21 +612,21 @@ class NearbyRelayManager private constructor(private val context: Context) {
                 dao.recordRetryFailure(
                     messageId = item.messageId,
                     status = nextStatus,
-                    error = "No RELAY_ACK from $peerName within ${ACK_TIMEOUT_MS / 1000}s",
+                    error = "No RELAY_ACK within ${ACK_TIMEOUT_MS / 1000}s",
                     nextRetryEpochMs = delayMs?.let { System.currentTimeMillis() + it },
                 )
-                _statusText.value = if (nextStatus == DeliveryStatus.DELIVERY_FAILED) {
-                    "Peer ACK failed after $MAX_PEER_RETRIES attempts for ${item.messageId.take(8)} (preserved in queue)"
-                } else {
-                    "ACK timeout for ${item.messageId.take(8)} — retry #$nextAttempt in ${(delayMs ?: 0L) / 1000}s"
-                }
+                recordDiag("ACK_TIMEOUT", "No RELAY_ACK for ${item.messageId.take(8)}; retry #$nextAttempt")
             }
             inFlightAckJobs[item.messageId] = ackWatchdog
 
             connectionsClient
                 .sendPayload(endpointId, Payload.fromBytes(wireBytes))
+                .addOnSuccessListener {
+                    recordDiag("MESSAGE_FORWARDED", "Sent envelope ${item.messageId.take(8)} (${wireBytes.size}B) to $endpointId")
+                }
                 .addOnFailureListener { err ->
                     inFlightAckJobs.remove(item.messageId)?.cancel()
+                    recordDiag("FORWARD_FAILED", "sendPayload failed for ${item.messageId.take(8)}: ${err.message}")
                     scope.launch {
                         val latest = dao.getMessageById(item.messageId) ?: return@launch
                         val nextAttempt = latest.retryCount + 1
@@ -486,7 +659,8 @@ class NearbyRelayManager private constructor(private val context: Context) {
             if (msgId.isNotBlank()) {
                 inFlightAckJobs.remove(msgId)?.cancel()
                 dao.markPeerAckReceived(msgId, ackPeer)
-                _statusText.value = "Peer RELAY_ACK confirmed by $ackPeer for ${msgId.take(8)}"
+                recordDiag("ACK_RECEIVED", "Peer RELAY_ACK received for ${msgId.take(8)} from $endpointId")
+                _statusText.value = "Peer confirmed receipt of ${msgId.take(8)}"
             }
             return
         }
@@ -498,13 +672,13 @@ class NearbyRelayManager private constructor(private val context: Context) {
             }
             if (alertId.isNotBlank()) {
                 dao.incrementAlertPeerAck(alertId)
+                recordDiag("ACK_RECEIVED", "Peer ALERT_ACK received for ${alertId.take(8)}")
                 syncClient.postAlertReceipt(
                     alertId = alertId,
                     eventType = AlertDeliveryStatus.ALERT_ACK_RECEIVED,
                     viaPeerDeviceId = ackPeer,
-                    detail = "Peer $ackPeer acknowledged receipt of offline alert.",
+                    detail = "Peer acknowledged receipt of offline alert.",
                 )
-                _statusText.value = "ALERT_ACK confirmed by $ackPeer for alert ${alertId.take(8)}"
             }
             return
         }
@@ -512,20 +686,19 @@ class NearbyRelayManager private constructor(private val context: Context) {
         if (frameType == "ALERT_ENVELOPE") {
             val incomingAlert = AegisAlertEnvelope.fromWireJson(raw) ?: return
             if (incomingAlert.isExpired()) return
-            // Cryptographic asymmetric ECDSA P-256 verification using pinned backend public key
             val pubKey = AegisPreferences.getAlertPublicKeySpki(context)
             if (!incomingAlert.verifyCryptographicSignature(pubKey)) {
-                _statusText.value = "Rejected unverified/tampered alert ${incomingAlert.alertId.take(8)} from peer"
+                recordDiag("ALERT_REJECTED", "Rejected unverified/tampered alert ${incomingAlert.alertId.take(8)}")
                 return
             }
             if (dao.hasAlert(incomingAlert.alertId)) {
                 val ack = AegisAlertEnvelope.buildAlertAckJson(incomingAlert.alertId, localDeviceId)
                 connectionsClient.sendPayload(endpointId, Payload.fromBytes(ack.toByteArray(StandardCharsets.UTF_8)))
+                recordDiag("ACK_SENT", "Re-sent ALERT_ACK for duplicate ${incomingAlert.alertId.take(8)}")
                 return
             }
 
             val relayedAlert = incomingAlert.withRelayHop(localDeviceId)
-            val peerName = _peers.value[endpointId]?.peerName?.removePrefix("AEGIS:") ?: endpointId
             dao.upsertAlert(
                 AlertEntity(
                     alertId = relayedAlert.alertId,
@@ -549,7 +722,7 @@ class NearbyRelayManager private constructor(private val context: Context) {
                     sourceChannel = "NEARBY_PEER",
                 )
             )
-            // Generate visible local Android system notification for newly received offline alert
+            recordDiag("PAYLOAD_PERSISTED", "Stored verified offline alert ${relayedAlert.alertId.take(8)}")
             AlertNotificationHelper.notifyNewAlert(
                 context = context,
                 alertId = relayedAlert.alertId,
@@ -560,12 +733,10 @@ class NearbyRelayManager private constructor(private val context: Context) {
                 alreadyStoredInRoom = false,
                 isExpired = relayedAlert.isExpired(),
             )
-            // Send genuine ALERT_ACK back to sending peer
             val ack = AegisAlertEnvelope.buildAlertAckJson(relayedAlert.alertId, localDeviceId)
             connectionsClient.sendPayload(endpointId, Payload.fromBytes(ack.toByteArray(StandardCharsets.UTF_8)))
-            _statusText.value = "Offline alert '${relayedAlert.title}' received from $peerName (hop ${relayedAlert.hopCount}/${relayedAlert.ttlHops})"
+            recordDiag("ACK_SENT", "Sent ALERT_ACK for ${relayedAlert.alertId.take(8)}")
 
-            // Continue relaying to other connected unseen peers if TTL permits
             val otherPeers = _peers.value.values
                 .filter { it.connected && it.endpointId != endpointId }
                 .map { it.endpointId }
@@ -578,14 +749,13 @@ class NearbyRelayManager private constructor(private val context: Context) {
         if (frameType == "ENVELOPE") {
             val incoming = AegisEnvelope.fromWireJson(raw) ?: return
             if (dao.hasSeen(incoming.messageId) || incoming.isExpired()) {
-                // Re-send ACK for idempotent duplicate suppression without duplicating local records
                 val ack = AegisEnvelope.buildRelayAckJson(incoming.messageId, localDeviceId)
                 connectionsClient.sendPayload(endpointId, Payload.fromBytes(ack.toByteArray(StandardCharsets.UTF_8)))
+                recordDiag("ACK_SENT", "Re-sent idempotent RELAY_ACK for ${incoming.messageId.take(8)}")
                 return
             }
 
-            // 1. Persist locally first as PEER_RECEIVED and emit genuine RELAY_ACK
-            // Append signed relay hop metadata WITHOUT modifying the immutable original E2E envelope
+            // 1. Persist locally FIRST (before sending RELAY_ACK) with signed relay-hop metadata
             val prevPeer = _peers.value[endpointId]?.peerName?.removePrefix("AEGIS:") ?: ""
             val relayed = incoming.withRelayHop(
                 relayDeviceId = localDeviceId,
@@ -596,8 +766,11 @@ class NearbyRelayManager private constructor(private val context: Context) {
             )
             dao.markSeen(SeenMessageEntity(messageId = relayed.messageId))
             dao.upsertOutbox(relayed.toOutboxEntity(DeliveryStatus.PEER_RECEIVED))
+            recordDiag("PAYLOAD_PERSISTED", "Persisted relayed envelope ${relayed.messageId.take(8)} (hop ${relayed.hopCount}/${relayed.ttlHops})")
+
             val ack = AegisEnvelope.buildRelayAckJson(relayed.messageId, localDeviceId)
             connectionsClient.sendPayload(endpointId, Payload.fromBytes(ack.toByteArray(StandardCharsets.UTF_8)))
+            recordDiag("ACK_SENT", "Sent RELAY_ACK for ${relayed.messageId.take(8)} to $endpointId")
 
             // 2. Dynamic Gateway Check FIRST: if internet is validated, attempt backend cloud sync
             var syncedToCloud = false
@@ -607,15 +780,18 @@ class NearbyRelayManager private constructor(private val context: Context) {
                 syncedToCloud =
                     outcome.backendReachable &&
                         dao.getDeliveryStatus(relayed.messageId) == DeliveryStatus.SYNCED_SERVER
+                recordDiag(
+                    if (syncedToCloud) "BACKEND_SYNC_OK" else "BACKEND_SYNC_FAIL",
+                    "Gateway sync for ${relayed.messageId.take(8)}: ${outcome.message}",
+                )
             }
 
             if (syncedToCloud) {
-                _statusText.value =
-                    "Gateway synced ${relayed.messageId.take(8)} to backend (SYNCED_SERVER); halted peer forwarding"
+                _statusText.value = "Gateway synced relayed message ${relayed.messageId.take(8)} to server"
                 return
             }
 
-            // 3. Offline OR backend unreachable -> enqueue WorkManager retry & attempt fallback peer relay
+            // 3. Offline OR backend unreachable -> enqueue WorkManager retry & forward to other peers
             SyncWorker.enqueueWhenOnline(context, replaceExisting = false)
             val otherPeers = _peers.value.values
                 .filter { it.connected && it.endpointId != endpointId }
@@ -623,19 +799,14 @@ class NearbyRelayManager private constructor(private val context: Context) {
 
             if (otherPeers.isNotEmpty() && relayed.hopCount < relayed.ttlHops) {
                 otherPeers.forEach { forwardPendingToPeer(it, forceNow = true) }
-                _statusText.value =
-                    "Backend unavailable — retained ${relayed.messageId.take(8)} & relaying to ${otherPeers.size} peer(s)"
-            } else {
-                _statusText.value = if (syncClient.hasActiveInternet()) {
-                    "Backend unreachable — ${relayed.messageId.take(8)} retained as QUEUED_FOR_CLOUD"
-                } else {
-                    "Offline — ${relayed.messageId.take(8)} stored (hop ${relayed.hopCount}/${relayed.ttlHops}) awaiting gateway/peer"
-                }
             }
         }
     }
 
     companion object {
+        private const val LOG_TAG = "AEGIS_P2P"
+        private const val MAX_DIAG_ENTRIES = 40
+        const val TIE_BREAKER_FALLBACK_MS = 3_000L
         const val ACK_TIMEOUT_MS = 15_000L
         const val MAX_PEER_RETRIES = 6
         val DISCOVERY_BACKOFF_MS = longArrayOf(20_000L, 40_000L, 60_000L, 120_000L)
@@ -647,6 +818,11 @@ class NearbyRelayManager private constructor(private val context: Context) {
             240_000L,
             300_000L,
         )
+
+        /** Deterministic tie-breaker: only the smaller endpointName initiates immediately. */
+        fun shouldInitiateImmediately(localName: String, remoteName: String): Boolean {
+            return localName.compareTo(remoteName) < 0
+        }
 
         @Volatile
         private var INSTANCE: NearbyRelayManager? = null
