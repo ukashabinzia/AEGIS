@@ -1,7 +1,13 @@
 """Role-based authentication for Web (HttpOnly Session + CSRF) and Android (DRF Token)."""
 
+import hashlib
+import threading
+from contextlib import contextmanager
+
 from django.contrib.auth import authenticate, login, logout
 from django.contrib.auth.models import Group, User
+from django.db import connection, transaction
+from django.db.models.functions import Lower, Trim
 from django.middleware.csrf import get_token
 from django.utils import timezone
 from django.utils.decorators import method_decorator
@@ -23,6 +29,52 @@ from core.models import DevicePushToken, RegisteredDevice
 
 ADMIN_GROUP = "ADMIN"
 CITIZEN_GROUP = "CITIZEN"
+CITIZEN_APP_UNAUTHORIZED_MSG = (
+    "This account is not authorized to use the Citizen App. Please use the Admin Portal."
+)
+DUPLICATE_EMAIL_MSG = "An account with this email address is already registered."
+
+_SQLITE_EMAIL_REG_LOCK = threading.Lock()
+
+
+def normalize_email(raw_email: str | None) -> str:
+    """Consistently normalize email addresses (strip whitespace and lowercase)."""
+    return str(raw_email or "").strip().lower()
+
+
+def email_already_registered(normalized_email: str) -> bool:
+    """Case-insensitive, whitespace-trimmed duplicate email check across all User accounts."""
+    if not normalized_email:
+        return False
+    return (
+        User.objects.annotate(norm_email=Lower(Trim("email")))
+        .filter(norm_email=normalized_email)
+        .exists()
+    )
+
+
+@contextmanager
+def email_registration_lock(normalized_email: str):
+    """Serialize concurrent registration attempts for the same normalized email.
+
+    Uses PostgreSQL transaction-scoped advisory locks in production (Neon) and a
+    process-wide lock on SQLite for local development/tests.
+    """
+    if not normalized_email:
+        yield
+        return
+    if connection.vendor == "postgresql":
+        lock_key = int.from_bytes(
+            hashlib.sha256(f"aegis_email:{normalized_email}".encode("utf-8")).digest()[:8],
+            byteorder="big",
+            signed=True,
+        )
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT pg_advisory_xact_lock(%s)", [lock_key])
+        yield
+    else:
+        with _SQLITE_EMAIL_REG_LOCK:
+            yield
 
 
 def get_user_role(user) -> str | None:
@@ -70,6 +122,22 @@ class IsAegisAdmin(permissions.BasePermission):
             request.user
             and request.user.is_authenticated
             and get_user_role(request.user) == ADMIN_GROUP
+        )
+
+
+class IsAegisCitizen(permissions.BasePermission):
+    """Restricts citizen-only mobile endpoints strictly to authenticated CITIZEN accounts."""
+
+    message = CITIZEN_APP_UNAUTHORIZED_MSG
+
+    def has_permission(self, request, view) -> bool:
+        return bool(
+            request.user
+            and request.user.is_authenticated
+            and request.user.is_active
+            and not request.user.is_staff
+            and not request.user.is_superuser
+            and get_user_role(request.user) == CITIZEN_GROUP
         )
 
 
@@ -166,7 +234,7 @@ class AuthRegisterCitizenView(APIView):
         username = str(request.data.get("username", "")).strip()
         password = str(request.data.get("password", ""))
         full_name = str(request.data.get("full_name", "")).strip()
-        email = str(request.data.get("email", "")).strip()
+        email = normalize_email(request.data.get("email", ""))
 
         if len(username) < 3:
             return Response(
@@ -178,22 +246,31 @@ class AuthRegisterCitizenView(APIView):
                 {"detail": "Password must be at least 8 characters."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        if User.objects.filter(username=username).exists():
-            return Response(
-                {"detail": "That username is already registered."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
 
-        name_parts = full_name.split(" ", 1) if full_name else [username]
-        user = User.objects.create_user(
-            username=username,
-            password=password,
-            email=email,
-            first_name=name_parts[0][:150],
-            last_name=name_parts[1][:150] if len(name_parts) > 1 else "",
-        )
-        citizen_group, _ = Group.objects.get_or_create(name=CITIZEN_GROUP)
-        user.groups.add(citizen_group)
+        with transaction.atomic():
+            with email_registration_lock(email):
+                if User.objects.filter(username=username).exists():
+                    return Response(
+                        {"detail": "That username is already registered."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                if email and email_already_registered(email):
+                    return Response(
+                        {"detail": DUPLICATE_EMAIL_MSG},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+
+                name_parts = full_name.split(" ", 1) if full_name else [username]
+                user = User.objects.create_user(
+                    username=username,
+                    password=password,
+                    email=email,
+                    first_name=name_parts[0][:150],
+                    last_name=name_parts[1][:150] if len(name_parts) > 1 else "",
+                )
+                citizen_group, _ = Group.objects.get_or_create(name=CITIZEN_GROUP)
+                user.groups.add(citizen_group)
+
         login(request, user)
 
         return Response(
@@ -244,13 +321,16 @@ class MobileTokenLoginView(APIView):
             )
 
         actual_role = get_user_role(user)
-        if expected_role and expected_role != actual_role:
+        # Strict server-side rule: Android Citizen App is strictly CITIZEN-only.
+        # ADMIN and SUPERUSER accounts must never receive a mobile Citizen token.
+        if (
+            actual_role != CITIZEN_GROUP
+            or user.is_staff
+            or user.is_superuser
+            or (expected_role and expected_role != CITIZEN_GROUP)
+        ):
             return Response(
-                {
-                    "detail": (
-                        f"Account '{username}' does not have {expected_role} access."
-                    )
-                },
+                {"detail": CITIZEN_APP_UNAUTHORIZED_MSG},
                 status=status.HTTP_403_FORBIDDEN,
             )
 
@@ -277,7 +357,7 @@ class MobileTokenRegisterCitizenView(APIView):
         username = str(request.data.get("username", "")).strip()
         password = str(request.data.get("password", ""))
         full_name = str(request.data.get("full_name", "")).strip()
-        email = str(request.data.get("email", "")).strip()
+        email = normalize_email(request.data.get("email", ""))
 
         if len(username) < 3:
             return Response(
@@ -289,23 +369,31 @@ class MobileTokenRegisterCitizenView(APIView):
                 {"detail": "Password must be at least 8 characters."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        if User.objects.filter(username=username).exists():
-            return Response(
-                {"detail": "That username is already registered."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
 
-        name_parts = full_name.split(" ", 1) if full_name else [username]
-        user = User.objects.create_user(
-            username=username,
-            password=password,
-            email=email,
-            first_name=name_parts[0][:150],
-            last_name=name_parts[1][:150] if len(name_parts) > 1 else "",
-        )
-        citizen_group, _ = Group.objects.get_or_create(name=CITIZEN_GROUP)
-        user.groups.add(citizen_group)
-        token, _ = Token.objects.get_or_create(user=user)
+        with transaction.atomic():
+            with email_registration_lock(email):
+                if User.objects.filter(username=username).exists():
+                    return Response(
+                        {"detail": "That username is already registered."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                if email and email_already_registered(email):
+                    return Response(
+                        {"detail": DUPLICATE_EMAIL_MSG},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+
+                name_parts = full_name.split(" ", 1) if full_name else [username]
+                user = User.objects.create_user(
+                    username=username,
+                    password=password,
+                    email=email,
+                    first_name=name_parts[0][:150],
+                    last_name=name_parts[1][:150] if len(name_parts) > 1 else "",
+                )
+                citizen_group, _ = Group.objects.get_or_create(name=CITIZEN_GROUP)
+                user.groups.add(citizen_group)
+                token, _ = Token.objects.get_or_create(user=user)
 
         return Response(
             {
@@ -330,9 +418,9 @@ class MobileTokenLogoutView(APIView):
 
 
 class DevicePushTokenView(APIView):
-    """POST /api/v1/devices/push-token/ — links an Android FCM token to the authenticated user."""
+    """POST /api/v1/devices/push-token/ — links an Android FCM token to the authenticated citizen."""
 
-    permission_classes = [IsAegisAuthenticated]
+    permission_classes = [IsAegisCitizen]
 
     def post(self, request):
         device_id = str(request.data.get("device_id", "")).strip()
@@ -355,9 +443,9 @@ class DevicePushTokenView(APIView):
 
 class DeviceIdentityRegisterView(APIView):
     """POST /api/v1/auth/devices/register/ — bind a device's Android Keystore ECDSA P-256 public key
-    to the authenticated user account. Never trusts client-supplied user_id."""
+    to the authenticated citizen account. Never trusts client-supplied user_id."""
 
-    permission_classes = [IsAegisAuthenticated]
+    permission_classes = [IsAegisCitizen]
 
     def post(self, request):
         device_id = str(request.data.get("device_id", "")).strip()

@@ -7,7 +7,10 @@ improves cross-site compatibility on Chrome/Android Chrome/Edge/Firefox without 
 HttpOnly, Secure, or CSRF protections.
 """
 
+import logging
 from django.conf import settings
+
+logger = logging.getLogger("core")
 
 
 class PartitionedCrossSiteCookieMiddleware:
@@ -23,29 +26,32 @@ class PartitionedCrossSiteCookieMiddleware:
         if getattr(settings, "DEBUG", False):
             return response
 
-        for cookie_name in self.TARGET_COOKIES:
-            morsel = response.cookies.get(cookie_name)
-            if morsel is None:
-                continue
-            samesite = str(morsel.get("samesite", "")).lower()
-            is_secure = bool(morsel.get("secure"))
-            if samesite == "none" and is_secure:
-                # Django's SimpleCookie doesn't have a built-in Partitioned attribute in all Python
-                # 3.12 patch releases; append cleanly to the rendered Set-Cookie header if absent.
-                self._ensure_partitioned(response, cookie_name)
+        try:
+            cookies = getattr(response, "cookies", None)
+            if not cookies:
+                return response
+            for cookie_name in self.TARGET_COOKIES:
+                morsel = cookies.get(cookie_name)
+                if morsel is None:
+                    continue
+                samesite = str(morsel.get("samesite", "")).lower()
+                is_secure = bool(morsel.get("secure"))
+                if samesite == "none" and is_secure:
+                    self._ensure_partitioned(morsel)
+        except Exception as exc:
+            logger.warning(
+                "partitioned_cookie_middleware_warning exc_type=%s",
+                exc.__class__.__name__,
+            )
         return response
 
     @staticmethod
-    def _ensure_partitioned(response, cookie_name: str) -> None:
-        morsel = response.cookies.get(cookie_name)
-        if morsel is None:
-            return
-        # Python 3.14+ supports morsel["partitioned"] natively; on Python 3.12 we use
-        # SimpleCookie's OutputString hook safely via response headers only if needed.
+    def _ensure_partitioned(morsel) -> None:
         if "partitioned" in morsel:
             morsel["partitioned"] = True
             return
-        # Safe fallback for Python 3.12: attach a custom output wrapper on the morsel
+        if getattr(morsel, "_aegis_partitioned_wrapped", False):
+            return
         original_output = morsel.OutputString
 
         def _output_with_partitioned(attrs=None):
@@ -55,3 +61,4 @@ class PartitionedCrossSiteCookieMiddleware:
             return rendered
 
         morsel.OutputString = _output_with_partitioned
+        morsel._aegis_partitioned_wrapped = True

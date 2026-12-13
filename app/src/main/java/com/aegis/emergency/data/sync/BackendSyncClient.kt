@@ -234,6 +234,7 @@ class BackendSyncClient(private val context: Context) {
             val body = JSONObject().apply {
                 put("username", username.trim())
                 put("password", password)
+                put("expected_role", "CITIZEN")
             }.toString()
             val req = Request.Builder()
                 .url("${AegisPreferences.getBackendUrl()}/auth/mobile/login/")
@@ -244,19 +245,33 @@ class BackendSyncClient(private val context: Context) {
                     val raw = resp.body?.string() ?: "{}"
                     val json = JSONObject(raw)
                     if (!resp.isSuccessful) {
+                        authStorage.clearSession()
+                        val fallbackMsg = if (resp.code == 403) {
+                            "This account is not authorized to use the Citizen App. Please use the Admin Portal."
+                        } else {
+                            "Invalid username or password."
+                        }
                         return@use AuthActionOutcome(
                             false,
-                            error = json.optString("detail", "Invalid username or password."),
+                            error = json.optString("detail", fallbackMsg),
                         )
                     }
                     _reachability.value = BackendReachability.REACHABLE
+                    val role = json.optString("role", "").uppercase()
+                    if (role != "CITIZEN") {
+                        authStorage.clearSession()
+                        return@use AuthActionOutcome(
+                            false,
+                            error = "This account is not authorized to use the Citizen App. Please use the Admin Portal.",
+                        )
+                    }
                     val token = json.getString("token")
                     val u = json.getJSONObject("user")
                     val citizen = AuthenticatedCitizen(
                         userId = u.optInt("id", 0),
                         username = u.getString("username"),
                         fullName = u.optString("full_name", u.getString("username")),
-                        role = json.optString("role", "CITIZEN"),
+                        role = role,
                     )
                     authStorage.saveSession(token, citizen)
                     AuthActionOutcome(true, user = citizen)
@@ -487,9 +502,13 @@ class BackendSyncClient(private val context: Context) {
         }
     }
 
-    /** Verifies persisted token against server when online; clears session on 401/expired token. */
+    /** Verifies persisted token against server when online; clears session on 401/expired or non-CITIZEN role. */
     suspend fun verifySessionIfOnline(): AuthenticatedCitizen? = withContext(Dispatchers.IO) {
         val localUser = authStorage.getUser() ?: return@withContext null
+        if (localUser.role.uppercase() != "CITIZEN") {
+            authStorage.clearSession()
+            return@withContext null
+        }
         if (!hasActiveInternet()) return@withContext localUser
         val req = Request.Builder()
             .url("${AegisPreferences.getBackendUrl()}/auth/me/")
@@ -505,7 +524,8 @@ class BackendSyncClient(private val context: Context) {
                 if (!resp.isSuccessful) return@use localUser
                 _reachability.value = BackendReachability.REACHABLE
                 val json = JSONObject(resp.body?.string() ?: "{}")
-                if (!json.optBoolean("is_authenticated", false)) {
+                val serverRole = json.optString("role", "").uppercase()
+                if (!json.optBoolean("is_authenticated", false) || serverRole != "CITIZEN") {
                     authStorage.clearSession()
                     return@use null
                 }

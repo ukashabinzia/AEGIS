@@ -13,7 +13,14 @@ from rest_framework.authtoken.models import Token
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from core.auth import ADMIN_GROUP, IsAegisSuperuser
+from core.auth import (
+    ADMIN_GROUP,
+    DUPLICATE_EMAIL_MSG,
+    IsAegisSuperuser,
+    email_already_registered,
+    email_registration_lock,
+    normalize_email,
+)
 from core.models import AdminAuditLog
 
 
@@ -71,7 +78,7 @@ class AdminUserListCreateView(APIView):
     @transaction.atomic
     def post(self, request):
         username = str(request.data.get("username", "")).strip()
-        email = str(request.data.get("email", "")).strip()
+        email = normalize_email(request.data.get("email", ""))
         full_name = str(request.data.get("full_name", "")).strip()
         password = str(request.data.get("password", ""))
 
@@ -80,39 +87,46 @@ class AdminUserListCreateView(APIView):
                 {"detail": "Username must be at least 3 characters."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        if User.objects.filter(username=username).exists():
-            return Response(
-                {"detail": "Unable to create account with the specified username."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
         if not password:
             return Response(
                 {"detail": "An initial password is required."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        name_parts = full_name.split(" ", 1) if full_name else [username]
-        candidate = User(
-            username=username,
-            email=email,
-            first_name=name_parts[0][:150],
-            last_name=name_parts[1][:150] if len(name_parts) > 1 else "",
-            is_staff=True,
-            is_superuser=False,  # Standard Admin by default; prevents accidental superuser sprawl
-            is_active=True,
-        )
-        try:
-            validate_password(password, user=candidate)
-        except DjangoValidationError as exc:
-            return Response(
-                {"detail": " ".join(exc.messages)},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+        with email_registration_lock(email):
+            if User.objects.filter(username=username).exists():
+                return Response(
+                    {"detail": "Unable to create account with the specified username."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if email and email_already_registered(email):
+                return Response(
+                    {"detail": DUPLICATE_EMAIL_MSG},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
 
-        candidate.set_password(password)
-        candidate.save()
-        admin_group, _ = Group.objects.get_or_create(name=ADMIN_GROUP)
-        candidate.groups.add(admin_group)
+            name_parts = full_name.split(" ", 1) if full_name else [username]
+            candidate = User(
+                username=username,
+                email=email,
+                first_name=name_parts[0][:150],
+                last_name=name_parts[1][:150] if len(name_parts) > 1 else "",
+                is_staff=True,
+                is_superuser=False,  # Standard Admin by default; prevents accidental superuser sprawl
+                is_active=True,
+            )
+            try:
+                validate_password(password, user=candidate)
+            except DjangoValidationError as exc:
+                return Response(
+                    {"detail": " ".join(exc.messages)},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            candidate.set_password(password)
+            candidate.save()
+            admin_group, _ = Group.objects.get_or_create(name=ADMIN_GROUP)
+            candidate.groups.add(admin_group)
 
         AdminAuditLog.objects.create(
             actor=request.user,

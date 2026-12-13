@@ -97,7 +97,8 @@ if DATABASE_URL and dj_database_url is not None:
     DATABASES = {
         "default": dj_database_url.parse(
             DATABASE_URL,
-            conn_max_age=600,
+            conn_max_age=60,
+            conn_health_checks=True,
             ssl_require=True,
         )
     }
