@@ -679,7 +679,7 @@ export function IncidentsTab({
                 className="w-full rounded-xl border border-slate-700 bg-navy-950 py-2 pl-9 pr-3 text-xs text-slate-100 placeholder:text-slate-500"
               />
             </div>
-            <div className="grid grid-cols-3 gap-2">
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
               <select
                 value={severityFilter}
                 onChange={(e) => setSeverityFilter(e.target.value)}

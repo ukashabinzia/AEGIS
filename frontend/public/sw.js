@@ -1,5 +1,5 @@
-/* AEGIS Citizen PWA Service Worker — Production Offline App Shell Cache */
-const CACHE_NAME = "aegis-shell-v2";
+/* AEGIS Admin Command Centre PWA Service Worker */
+const CACHE_NAME = "aegis-shell-v3";
 const APP_SHELL_URLS = ["/manifest.webmanifest", "/icons/aegis-icon.svg"];
 
 function isDevOrApiPath(pathname) {
@@ -49,7 +49,7 @@ self.addEventListener("fetch", (event) => {
           }
           return response;
         })
-        .catch(() => caches.match("/") || caches.match("/citizen"))
+        .catch(() => caches.match("/"))
     );
     return;
   }

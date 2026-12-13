@@ -126,8 +126,18 @@ export function AdminPage() {
       .getAuthMe()
       .then((res) => {
         if (!mounted) return;
-        if (!res.is_authenticated || res.role !== "ADMIN" || !res.user) {
+        if (!res.is_authenticated || !res.user) {
           navigate("/admin/login", { replace: true });
+          return;
+        }
+        if (res.role !== "ADMIN") {
+          navigate("/admin/login", {
+            replace: true,
+            state: {
+              accessDenied:
+                "Access denied: administrator privileges are required to open the Command Centre.",
+            },
+          });
           return;
         }
         setAuthUser(res.user);
@@ -228,14 +238,14 @@ export function AdminPage() {
       </aside>
 
       {/* Main Content */}
-      <div className="flex min-w-0 flex-1 flex-col">
-        <header className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/70 bg-navy-950/65 px-5 py-3 backdrop-blur-xl">
-          <div className="flex items-center gap-3">
-            <h1 className="text-base font-bold text-white">
+      <div className="flex min-w-0 flex-1 flex-col overflow-x-hidden">
+        <header className="flex flex-wrap items-center justify-between gap-2.5 border-b border-slate-800/70 bg-navy-950/65 px-3.5 py-3 backdrop-blur-xl sm:px-5">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <h1 className="truncate text-sm font-bold text-white sm:text-base">
               {navItems.find((n) => n.id === activeTab)?.label}
             </h1>
             <span
-              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${
+              className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium ${
                 health?.status === "ok"
                   ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
                   : "border-red-500/30 bg-red-500/10 text-red-300"
@@ -250,7 +260,7 @@ export function AdminPage() {
             </span>
           </div>
 
-          <div className="flex items-center gap-2.5">
+          <div className="flex w-full flex-wrap items-center justify-between gap-2 sm:w-auto sm:justify-end">
             {authUser && (
               <span className="hidden items-center gap-1.5 rounded-xl border border-slate-700/80 bg-navy-900/80 px-3 py-1.5 text-xs text-slate-200 sm:inline-flex">
                 <UserCheck className="h-3.5 w-3.5 text-sky-400" />
@@ -261,9 +271,10 @@ export function AdminPage() {
               </span>
             )}
             <select
+              aria-label="Admin Navigation"
               value={activeTab}
               onChange={(e) => setActiveTab(e.target.value as AdminTab)}
-              className="rounded-lg border border-slate-700 bg-navy-950 px-2.5 py-1.5 text-xs text-slate-100 lg:hidden"
+              className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-navy-950 px-2.5 py-1.5 text-xs text-slate-100 sm:flex-none lg:hidden"
             >
               {navItems.map((n) => (
                 <option key={n.id} value={n.id}>
@@ -271,18 +282,28 @@ export function AdminPage() {
                 </option>
               ))}
             </select>
-            <button
-              onClick={refreshAll}
-              disabled={loading}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-navy-900/80 px-3 py-1.5 text-xs font-semibold text-slate-200 hover:border-slate-500 disabled:opacity-50"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-              Refresh
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                onClick={refreshAll}
+                disabled={loading}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-navy-900/80 px-2.5 py-1.5 text-xs font-semibold text-slate-200 hover:border-slate-500 disabled:opacity-50 sm:px-3"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+                <span className="hidden xs:inline sm:inline">Refresh</span>
+              </button>
+              <button
+                onClick={handleLogout}
+                title="Sign Out"
+                className="inline-flex items-center gap-1 rounded-xl border border-slate-700 bg-navy-900/80 px-2.5 py-1.5 text-xs font-semibold text-slate-300 hover:border-red-500/40 hover:text-red-300 lg:hidden"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+                <span>Sign Out</span>
+              </button>
+            </div>
           </div>
         </header>
 
-        <main className="flex-1 p-5 sm:p-6">
+        <main className="flex-1 overflow-x-hidden p-3.5 sm:p-6">
           {error && (
             <div className="mb-5 rounded-xl border border-red-500/40 bg-red-500/10 px-4 py-3 text-xs text-red-200">
               {error}
@@ -306,7 +327,7 @@ export function AdminPage() {
               stations={stations}
               selectedIncidentId={selectedDetail?.id}
               onSelectIncident={handleSelectIncident}
-              heightClass="h-[560px]"
+              heightClass="h-[380px] sm:h-[560px]"
             />
           )}
 

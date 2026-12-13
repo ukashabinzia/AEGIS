@@ -52,5 +52,8 @@ services:
         value: no-cache, no-store, must-revalidate
     routes:
       - type: rewrite
+        source: /api/*
+        destination: https://aegis-emergency-response-zu5k.onrender.com/api/*
+      - type: rewrite
         source: /*
         destination: /index.html
