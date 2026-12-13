@@ -32,8 +32,6 @@ const WEATHER_STATUS_STYLE: Record<string, string> = {
 export function MonitoringTab({
   weather,
   weatherStatus = "CACHED",
-  weatherError = "",
-  weatherDegradedMsg = "",
   alerts,
   onRefresh,
 }: MonitoringTabProps) {
@@ -54,14 +52,14 @@ export function MonitoringTab({
     setRefreshingWeather(true);
     setWeatherMsg(null);
     try {
-      const res = await aegisApi.refreshWeather();
-      setWeatherMsg(
-        `Weather updated (${res.status}) from ${res.attribution} — Risk Level: ${res.observation.deterministic_risk_level}.`
-      );
+      await aegisApi.refreshWeather();
+      setWeatherMsg("Weather data updated successfully.");
       await onRefresh();
-    } catch (err) {
+    } catch {
       setWeatherMsg(
-        err instanceof Error ? err.message : "Unable to refresh Open-Meteo weather."
+        weather.length > 0
+          ? "Unable to retrieve fresh weather data. Showing the latest available observation."
+          : "Unable to retrieve fresh weather data. Please try again later."
       );
     } finally {
       setRefreshingWeather(false);
@@ -116,7 +114,7 @@ export function MonitoringTab({
                 </span>
               </div>
               <p className="text-xs text-slate-400">
-                Primary: Open-Meteo · Fallback: MET Norway · Forecast-based risk only.
+                Live weather monitoring and forecast-based hazard risk.
               </p>
             </div>
           </div>
@@ -131,21 +129,16 @@ export function MonitoringTab({
         </div>
 
         {weatherMsg && <p className="mt-3 text-xs text-sky-300">{weatherMsg}</p>}
-        {weatherStatus === "LIVE" && weatherError && (
-          <p className="mt-3 text-xs text-emerald-300">
-            Active fallback notice: {weatherError}
-          </p>
-        )}
         {(weatherStatus === "UNAVAILABLE" || weatherStatus === "DEGRADED_CACHED") && (
           <div className="mt-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200">
-            <strong>Weather Provider Degraded ({weatherStatus.replace(/_/g, " ")}):</strong>{" "}
-            {weatherDegradedMsg ||
-              "Live weather providers are temporarily unreachable. Unavailable readings are never shown as zero."}
-            {weatherError && (
-              <div className="mt-1 font-mono text-[11px] text-amber-300/90">
-                Diagnostics: {weatherError}
-              </div>
-            )}
+            <strong>
+              {weatherStatus === "DEGRADED_CACHED"
+                ? "Showing Cached Weather Observation:"
+                : "Weather Data Temporarily Unavailable:"}
+            </strong>{" "}
+            {weatherStatus === "DEGRADED_CACHED"
+              ? "Unable to retrieve fresh weather data. Showing the latest available observation."
+              : "Live weather data is temporarily unavailable. Unavailable readings are never shown as zero."}
           </div>
         )}
 
@@ -200,8 +193,8 @@ export function MonitoringTab({
           })()
         ) : (
           <p className="mt-4 text-xs text-slate-400">
-            Weather data is currently unavailable. Click &ldquo;Refresh Weather&rdquo; to retry
-            Open-Meteo and MET Norway for Islamabad (PK-ISB).
+            Weather data is currently unavailable. Click &ldquo;Refresh Weather&rdquo; to check for
+            the latest observation.
           </p>
         )}
       </div>

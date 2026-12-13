@@ -1,11 +1,13 @@
 package com.aegis.emergency.p2p
 
 import android.content.Context
+import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.util.Log
+import androidx.core.content.ContextCompat
 import com.aegis.emergency.crypto.DeviceIdentityCrypto
 import com.aegis.emergency.data.local.AegisDatabase
 import com.aegis.emergency.data.local.AlertDeliveryStatus
@@ -89,11 +91,26 @@ class NearbyRelayManager private constructor(private val context: Context) {
     private val _isRunning = MutableStateFlow(false)
     val isRunning: StateFlow<Boolean> = _isRunning
 
+    private val _advertisingRequested = MutableStateFlow(false)
+    val advertisingRequested: StateFlow<Boolean> = _advertisingRequested
+
     private val _advertisingActive = MutableStateFlow(false)
     val advertisingActive: StateFlow<Boolean> = _advertisingActive
 
+    private val _advertisingFailureReason = MutableStateFlow<String?>(null)
+    val advertisingFailureReason: StateFlow<String?> = _advertisingFailureReason
+
+    private val _discoveryRequested = MutableStateFlow(false)
+    val discoveryRequested: StateFlow<Boolean> = _discoveryRequested
+
     private val _discoveryActive = MutableStateFlow(false)
     val discoveryActive: StateFlow<Boolean> = _discoveryActive
+
+    private val _discoveryFailureReason = MutableStateFlow<String?>(null)
+    val discoveryFailureReason: StateFlow<String?> = _discoveryFailureReason
+
+    private val _lastSuccessfulDiscoveryUtc = MutableStateFlow<String?>(null)
+    val lastSuccessfulDiscoveryUtc: StateFlow<String?> = _lastSuccessfulDiscoveryUtc
 
     private val _statusText = MutableStateFlow("Nearby P2P radio idle")
     val statusText: StateFlow<String> = _statusText
@@ -368,6 +385,23 @@ class NearbyRelayManager private constructor(private val context: Context) {
 
     fun startMeshRadio() {
         registerGatewayCallback()
+        val missing = NearbyPermissionHelper.missingRequiredNearbyPermissions { perm ->
+            ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isNotEmpty()) {
+            _advertisingActive.value = false
+            _discoveryActive.value = false
+            _isRunning.value = false
+            val reason = if (missing.contains(android.Manifest.permission.ACCESS_COARSE_LOCATION)) {
+                "Discovery blocked: Coarse location permission required"
+            } else {
+                "Missing permissions: ${missing.joinToString(", ") { NearbyPermissionHelper.friendlyPermissionName(it) }}"
+            }
+            _discoveryFailureReason.value = reason
+            _statusText.value = reason
+            recordDiag("PERMISSIONS_MISSING", reason)
+            return
+        }
         if (_isRunning.value && _advertisingActive.value && _discoveryActive.value) return
         _isRunning.value = true
         discoveryBackoffIndex = 0
@@ -378,33 +412,43 @@ class NearbyRelayManager private constructor(private val context: Context) {
 
     private fun ensureAdvertisingStarted() {
         if (_advertisingActive.value) return
+        _advertisingRequested.value = true
         val advOptions = AdvertisingOptions.Builder().setStrategy(strategy).build()
         try {
             connectionsClient
                 .startAdvertising(localEndpointName, serviceId, connectionLifecycleCallback, advOptions)
                 .addOnSuccessListener {
                     _advertisingActive.value = true
+                    _advertisingFailureReason.value = null
                     _isRunning.value = true
                     recordDiag("ADVERTISING_STARTED", "Advertising $serviceId (P2P_CLUSTER)")
-                    _statusText.value = "Nearby relay ready — searching for peers..."
+                    if (_discoveryActive.value) {
+                        _statusText.value = "Nearby relay active — searching for peers..."
+                    }
                 }
                 .addOnFailureListener { e ->
                     if (e.message?.contains("ALREADY_ADVERTISING", ignoreCase = true) == true) {
                         _advertisingActive.value = true
+                        _advertisingFailureReason.value = null
                     } else {
                         _advertisingActive.value = false
+                        val friendly = NearbyPermissionHelper.formatDiscoveryFailureReason(e.message)
+                        _advertisingFailureReason.value = friendly
                         recordDiag("ADVERTISING_FAILED", e.message ?: "Bluetooth/Wi-Fi unavailable")
-                        _statusText.value = "Nearby advertising paused — check Bluetooth & Wi-Fi"
+                        _statusText.value = friendly
                     }
                 }
         } catch (se: SecurityException) {
             _advertisingActive.value = false
+            val friendly = NearbyPermissionHelper.formatDiscoveryFailureReason(se.message)
+            _advertisingFailureReason.value = friendly
             recordDiag("ADVERTISING_FAILED", "Permission denied: ${se.message}")
         }
     }
 
     private fun ensureDiscoveryStarted() {
         if (_discoveryActive.value) return
+        _discoveryRequested.value = true
         val discOptions = DiscoveryOptions.Builder().setStrategy(strategy).build()
         lastDiscoveryRefreshMs = System.currentTimeMillis()
         try {
@@ -412,19 +456,32 @@ class NearbyRelayManager private constructor(private val context: Context) {
                 .startDiscovery(serviceId, discoveryCallback, discOptions)
                 .addOnSuccessListener {
                     _discoveryActive.value = true
+                    _discoveryFailureReason.value = null
+                    _lastSuccessfulDiscoveryUtc.value = Instant.now().toString().take(19)
                     _isRunning.value = true
                     recordDiag("DISCOVERY_STARTED", "Discovering $serviceId (P2P_CLUSTER)")
+                    if (_advertisingActive.value) {
+                        _statusText.value = "Nearby relay active — searching for peers..."
+                    }
                 }
                 .addOnFailureListener { e ->
                     if (e.message?.contains("ALREADY_DISCOVERING", ignoreCase = true) == true) {
                         _discoveryActive.value = true
+                        _discoveryFailureReason.value = null
                     } else {
+                        // NEVER report discoveryActive=true when SDK rejected discovery
                         _discoveryActive.value = false
+                        val friendly = NearbyPermissionHelper.formatDiscoveryFailureReason(e.message)
+                        _discoveryFailureReason.value = friendly
+                        _statusText.value = friendly
                         recordDiag("DISCOVERY_FAILED", e.message ?: "Nearby discovery unavailable")
                     }
                 }
         } catch (se: SecurityException) {
             _discoveryActive.value = false
+            val friendly = NearbyPermissionHelper.formatDiscoveryFailureReason(se.message)
+            _discoveryFailureReason.value = friendly
+            _statusText.value = friendly
             recordDiag("DISCOVERY_FAILED", "Permission denied: ${se.message}")
         }
     }
@@ -502,7 +559,9 @@ class NearbyRelayManager private constructor(private val context: Context) {
             connectionsClient.stopAllEndpoints()
         } catch (_: Exception) {
         }
+        _advertisingRequested.value = false
         _advertisingActive.value = false
+        _discoveryRequested.value = false
         _discoveryActive.value = false
         _isRunning.value = false
         _peers.value = emptyMap()

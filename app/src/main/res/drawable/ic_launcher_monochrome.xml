@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Monochrome Shield Outline -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="4.8"
+        android:strokeLineJoin="round"
+        android:pathData="M54,26.5 L75.5,35 L75.5,54.4 C75.5,67.1 66.1,76.9 54,81.5 C41.9,76.9 32.5,67.1 32.5,54.4 L32.5,35 Z" />
+
+    <!-- Monochrome Relay Links -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="2.4"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M54,39 L43.5,58.5 L64.5,58.5 Z M54,53 L54,39 M54,53 L43.5,58.5 M54,53 L64.5,58.5 M54,53 L54,67.5" />
+
+    <!-- Monochrome Nodes -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,35.6 A3.4,3.4 0 1,0 54,42.4 A3.4,3.4 0 1,0 54,35.6 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M43.5,55.3 A3.2,3.2 0 1,0 43.5,61.7 A3.2,3.2 0 1,0 43.5,55.3 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M64.5,55.3 A3.2,3.2 0 1,0 64.5,61.7 A3.2,3.2 0 1,0 64.5,55.3 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,48.0 A5.0,5.0 0 1,0 54,58.0 A5.0,5.0 0 1,0 54,48.0 Z" />
+</vector>

@@ -2,6 +2,9 @@ package com.aegis.emergency.ui
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -10,6 +13,7 @@ import android.os.PowerManager
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -44,6 +48,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -57,12 +62,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
-import com.aegis.emergency.crypto.DeviceIdentityCrypto
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import com.aegis.emergency.R
 import com.aegis.emergency.data.auth.AuthenticatedCitizen
 import com.aegis.emergency.data.auth.SecureAuthStorage
 import com.aegis.emergency.data.local.AegisDatabase
@@ -78,7 +88,9 @@ import com.aegis.emergency.data.sync.SyncWorker
 import com.aegis.emergency.data.sync.toAlertEnvelope
 import com.aegis.emergency.data.sync.toOutboxEntity
 import com.aegis.emergency.p2p.AegisMeshForegroundService
+import com.aegis.emergency.p2p.NearbyPermissionHelper
 import com.aegis.emergency.p2p.NearbyRelayManager
+import com.aegis.emergency.p2p.PermissionActionResult
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
 import com.google.android.gms.tasks.CancellationTokenSource
@@ -175,14 +187,14 @@ fun AegisAppScreen(
     val alerts by dao.observeAlerts().collectAsState(initial = emptyList())
     val myReports by dao.observeCitizenReports().collectAsState(initial = emptyList())
     val meshRunning by nearbyManager.isRunning.collectAsState()
+    val serviceStartupRequested by AegisMeshForegroundService.serviceStartupRequested.collectAsState()
     val fgServiceRunning by AegisMeshForegroundService.serviceRunning.collectAsState()
-    val meshStatus by nearbyManager.statusText.collectAsState()
     val advertisingActive by nearbyManager.advertisingActive.collectAsState()
+    val advertisingFailureReason by nearbyManager.advertisingFailureReason.collectAsState()
     val discoveryActive by nearbyManager.discoveryActive.collectAsState()
-    val p2pDiagnostics by nearbyManager.diagnostics.collectAsState()
+    val discoveryFailureReason by nearbyManager.discoveryFailureReason.collectAsState()
     val peers by nearbyManager.peers.collectAsState()
     val internetOnline by nearbyManager.internetOnline.collectAsState()
-    val backendReachability by BackendSyncClient.reachability.collectAsState()
 
     var selectedTab by remember { mutableIntStateOf(if (openAlertsSignal > 0) 1 else 0) }
     LaunchedEffect(openAlertsSignal) {
@@ -200,48 +212,32 @@ fun AegisAppScreen(
     var showReportDialog by remember { mutableStateOf(false) }
     var selectedAlertForDetails by remember { mutableStateOf<AlertEntity?>(null) }
     var feedbackBanner by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
-    var showAdvancedDiagnostics by remember { mutableStateOf(false) }
-    var permissionsMissing by remember { mutableStateOf(false) }
 
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val activity = remember(context) { context.findActivity() }
     val pinnedPublicKeySpki = remember { AegisPreferences.getAlertPublicKeySpki(context) }
 
-    val requiredPermissions = remember {
-        buildList {
-            add(Manifest.permission.ACCESS_FINE_LOCATION)
-            add(Manifest.permission.ACCESS_COARSE_LOCATION)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                add(Manifest.permission.BLUETOOTH_SCAN)
-                add(Manifest.permission.BLUETOOTH_ADVERTISE)
-                add(Manifest.permission.BLUETOOTH_CONNECT)
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                add(Manifest.permission.NEARBY_WIFI_DEVICES)
-                add(Manifest.permission.POST_NOTIFICATIONS)
-            }
-        }.toTypedArray()
+    fun computeMissingRequiredPermissions(): List<String> {
+        return NearbyPermissionHelper.missingRequiredNearbyPermissions(
+            sdkInt = Build.VERSION.SDK_INT,
+            isGranted = { perm ->
+                ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED
+            },
+        )
     }
 
-    fun hasNearbyRadioPermissions(): Boolean {
-        val radioPerms = buildList {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                add(Manifest.permission.BLUETOOTH_SCAN)
-                add(Manifest.permission.BLUETOOTH_ADVERTISE)
-                add(Manifest.permission.BLUETOOTH_CONNECT)
-            } else {
-                add(Manifest.permission.ACCESS_FINE_LOCATION)
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                add(Manifest.permission.NEARBY_WIFI_DEVICES)
-            }
-        }
-        return radioPerms.all { perm ->
-            ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED
-        }
-    }
+    var missingRequiredPerms by remember { mutableStateOf(computeMissingRequiredPermissions()) }
+    var hasRequestedPermissionsOnce by remember { mutableStateOf(false) }
 
-    fun hasAllCorePermissions(): Boolean {
-        return requiredPermissions.all { perm ->
-            ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED
+    fun openAppSettings() {
+        try {
+            val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.fromParts("package", context.packageName, null)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        } catch (_: Exception) {
+            feedbackBanner = false to "Unable to open Android Settings automatically. Open Settings > Apps > AEGIS > Permissions."
         }
     }
 
@@ -289,24 +285,100 @@ fun AegisAppScreen(
         }
     }
 
+    fun refreshPermissionStateAndAutoStart(showFeedbackIfStarted: Boolean = false) {
+        val missing = computeMissingRequiredPermissions()
+        missingRequiredPerms = missing
+        captureLiveGps()
+        if (missing.isEmpty() && AegisPreferences.isAutoMeshEnabled(context)) {
+            AegisMeshForegroundService.start(context)
+            if (showFeedbackIfStarted) {
+                feedbackBanner = true to "Required permissions granted. Offline emergency relay started."
+            }
+        }
+    }
+
     val permLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
-        permissionsMissing = !hasNearbyRadioPermissions()
+        val missing = computeMissingRequiredPermissions()
+        missingRequiredPerms = missing
         captureLiveGps()
-        if (hasNearbyRadioPermissions() && AegisPreferences.isAutoMeshEnabled(context)) {
+        if (missing.isEmpty()) {
             AegisMeshForegroundService.start(context)
+            feedbackBanner = true to "Nearby & Location permissions granted. Starting offline emergency relay..."
+        } else {
+            val names = missing.joinToString(", ") { NearbyPermissionHelper.friendlyPermissionName(it) }
+            val anyPermanentlyDenied = activity != null && missing.any { perm ->
+                !ActivityCompat.shouldShowRequestPermissionRationale(activity, perm)
+            }
+            feedbackBanner = false to if (anyPermanentlyDenied) {
+                "Relay blocked: $names denied in Android. Tap Permissions again to open App Settings."
+            } else {
+                "Relay requires $names to discover nearby devices offline."
+            }
+        }
+    }
+
+    fun handlePermissionsAction(startRelayIfReady: Boolean) {
+        val decision = NearbyPermissionHelper.evaluateAction(
+            sdkInt = Build.VERSION.SDK_INT,
+            hasRequestedBefore = hasRequestedPermissionsOnce,
+            isGranted = { perm ->
+                ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED
+            },
+            shouldShowRationale = { perm ->
+                activity?.let { ActivityCompat.shouldShowRequestPermissionRationale(it, perm) } ?: true
+            },
+        )
+        missingRequiredPerms = decision.missingRequiredNearby
+        when (decision.action) {
+            PermissionActionResult.ALL_GRANTED -> {
+                captureLiveGps()
+                if (startRelayIfReady) {
+                    AegisMeshForegroundService.start(context)
+                    feedbackBanner = true to if (fgServiceRunning && advertisingActive && discoveryActive) {
+                        "Offline emergency relay is active and scanning for nearby devices."
+                    } else {
+                        "All required permissions granted. Starting offline emergency relay..."
+                    }
+                } else {
+                    if (decision.missingOptionalUx.isNotEmpty() && !hasRequestedPermissionsOnce) {
+                        hasRequestedPermissionsOnce = true
+                        permLauncher.launch(decision.missingOptionalUx.toTypedArray())
+                    } else {
+                        AegisMeshForegroundService.start(context)
+                        feedbackBanner = true to "All required offline relay permissions are granted."
+                    }
+                }
+            }
+            PermissionActionResult.REQUEST_RUNTIME -> {
+                hasRequestedPermissionsOnce = true
+                permLauncher.launch(decision.allMissingToRequest.toTypedArray())
+            }
+            PermissionActionResult.OPEN_SETTINGS -> {
+                val names = decision.missingRequiredNearby.joinToString(", ") { NearbyPermissionHelper.friendlyPermissionName(it) }
+                feedbackBanner = false to "Opening Android Settings — please allow $names for offline relay."
+                openAppSettings()
+            }
+        }
+    }
+
+    // Refresh permission state automatically when returning from Android Settings
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                refreshPermissionStateAndAutoStart(showFeedbackIfStarted = false)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
         }
     }
 
     // Automatic P2P & GPS initialization on launch whenever Nearby radio permissions are granted
     LaunchedEffect(user.userId) {
-        val radioReady = hasNearbyRadioPermissions()
-        permissionsMissing = !radioReady
-        captureLiveGps()
-        if (radioReady && AegisPreferences.isAutoMeshEnabled(context) && !fgServiceRunning) {
-            AegisMeshForegroundService.start(context)
-        }
+        refreshPermissionStateAndAutoStart(showFeedbackIfStarted = false)
         if (syncClient.hasActiveInternet()) {
             syncClient.probeBackendHealth()
             syncClient.bootstrapDeviceCryptoIdentity()
@@ -429,24 +501,63 @@ fun AegisAppScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column {
-                    Text("AEGIS", color = MainText, fontSize = 20.sp, fontWeight = FontWeight.Black, letterSpacing = 0.5.sp)
-                    Text(user.fullName, color = SecondaryText, fontSize = 12.sp)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Image(
+                        painter = painterResource(id = R.drawable.ic_aegis_logo),
+                        contentDescription = "AEGIS Logo",
+                        modifier = Modifier.size(34.dp),
+                    )
+                    Column {
+                        Text("AEGIS", color = MainText, fontSize = 20.sp, fontWeight = FontWeight.Black, letterSpacing = 0.5.sp)
+                        Text(user.fullName, color = SecondaryText, fontSize = 12.sp)
+                    }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                     StatusPill(
                         text = if (internetOnline) "Online" else "Offline",
                         color = if (internetOnline) SuccessGreen else WarningAmber,
                     )
+                    val relayFullyActive = fgServiceRunning && advertisingActive && discoveryActive
+                    val relayBlocked = missingRequiredPerms.isNotEmpty() || !discoveryFailureReason.isNullOrBlank() || !advertisingFailureReason.isNullOrBlank()
+                    val relayPillText = when {
+                        relayFullyActive -> "Relay Active"
+                        relayBlocked -> "Relay Blocked"
+                        fgServiceRunning || serviceStartupRequested || meshRunning -> "Relay Starting"
+                        else -> "Relay Setup"
+                    }
+                    val relayPillColor = when {
+                        relayFullyActive -> InfoBlue
+                        relayBlocked -> EmergencyRed
+                        fgServiceRunning || serviceStartupRequested || meshRunning -> WarningAmber
+                        else -> SecondaryText
+                    }
                     StatusPill(
-                        text = if (meshRunning || fgServiceRunning) "Relay Ready" else "Relay Setup",
-                        color = if (meshRunning || fgServiceRunning) InfoBlue else SecondaryText,
+                        text = relayPillText,
+                        color = relayPillColor,
+                        onClick = { handlePermissionsAction(startRelayIfReady = true) },
                     )
                 }
             }
 
-            // One-time setup banner ONLY if permissions are missing
-            if (permissionsMissing) {
+            // Actionable setup banner when required permissions are missing or discovery is blocked
+            if (missingRequiredPerms.isNotEmpty() || !discoveryFailureReason.isNullOrBlank()) {
+                val bannerTitle = if (missingRequiredPerms.isNotEmpty()) {
+                    "Enable Automatic Emergency Relay"
+                } else {
+                    "Offline Relay Needs Attention"
+                }
+                val bannerSubtitle = when {
+                    !discoveryFailureReason.isNullOrBlank() -> discoveryFailureReason!!
+                    else -> {
+                        val missingNames = missingRequiredPerms.joinToString(", ") {
+                            NearbyPermissionHelper.friendlyPermissionName(it)
+                        }
+                        "Required for offline peer discovery: $missingNames."
+                    }
+                }
                 Card(
                     colors = CardDefaults.cardColors(containerColor = CardSurface),
                     shape = RoundedCornerShape(14.dp),
@@ -462,20 +573,24 @@ fun AegisAppScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("Enable Automatic Emergency Relay", color = MainText, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                            Text(bannerTitle, color = MainText, fontWeight = FontWeight.Bold, fontSize = 12.sp)
                             Text(
-                                "Allow Location, Nearby & Notifications so offline SOS relays automatically.",
+                                bannerSubtitle,
                                 color = SecondaryText,
                                 fontSize = 11.sp,
                             )
                         }
                         Spacer(Modifier.size(8.dp))
                         Button(
-                            onClick = { permLauncher.launch(requiredPermissions) },
+                            onClick = { handlePermissionsAction(startRelayIfReady = true) },
                             colors = ButtonDefaults.buttonColors(containerColor = EmergencyRed),
                             shape = RoundedCornerShape(10.dp),
                         ) {
-                            Text("Allow", fontSize = 11.sp, color = Color.White)
+                            Text(
+                                if (missingRequiredPerms.isNotEmpty()) "Allow" else "Retry",
+                                fontSize = 11.sp,
+                                color = Color.White,
+                            )
                         }
                     }
                 }
@@ -894,17 +1009,37 @@ fun AegisAppScreen(
                             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Text("Offline Relay Setup", color = MainText, fontWeight = FontWeight.Bold, fontSize = 14.sp)
                                 Text(
-                                    "Keep Bluetooth and Wi-Fi enabled and allow unrestricted battery usage so AEGIS can relay messages automatically when networks fail.",
+                                    "Keep Bluetooth, Location, and Wi-Fi enabled and allow unrestricted battery usage so AEGIS can relay messages automatically when networks fail.",
                                     color = SecondaryText,
                                     fontSize = 11.sp,
                                 )
+                                if (missingRequiredPerms.isNotEmpty()) {
+                                    Text(
+                                        "Missing required: ${missingRequiredPerms.joinToString(", ") { NearbyPermissionHelper.friendlyPermissionName(it) }}",
+                                        color = EmergencyRed,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                } else if (!discoveryFailureReason.isNullOrBlank()) {
+                                    Text(
+                                        discoveryFailureReason!!,
+                                        color = EmergencyRed,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                }
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     OutlinedButton(
-                                        onClick = { permLauncher.launch(requiredPermissions) },
+                                        onClick = { handlePermissionsAction(startRelayIfReady = true) },
                                         modifier = Modifier.weight(1f),
                                         shape = RoundedCornerShape(10.dp),
                                     ) {
-                                        Text("Permissions", color = MainText, fontSize = 12.sp)
+                                        Text(
+                                            if (missingRequiredPerms.isNotEmpty()) "Permissions" else "Relay Ready",
+                                            color = if (missingRequiredPerms.isNotEmpty()) EmergencyRed else SuccessGreen,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
                                     }
                                     OutlinedButton(
                                         onClick = {
@@ -929,62 +1064,6 @@ fun AegisAppScreen(
                                             color = if (ignoringBatteryOpt) SuccessGreen else MainText,
                                             fontSize = 11.sp,
                                         )
-                                    }
-                                }
-                            }
-                        }
-
-                        // Gated Developer Diagnostics (no keys, no secrets, no other citizen names)
-                        Card(
-                            colors = CardDefaults.cardColors(containerColor = CardSurface),
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .border(1.dp, SubtleBorder, RoundedCornerShape(14.dp)),
-                        ) {
-                            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable { showAdvancedDiagnostics = !showAdvancedDiagnostics },
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Text("Developer Diagnostics", color = SecondaryText, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
-                                    Text(if (showAdvancedDiagnostics) "Hide" else "Show", color = InfoBlue, fontSize = 12.sp)
-                                }
-                                if (showAdvancedDiagnostics) {
-                                    val reachLabel = when (backendReachability) {
-                                        BackendReachability.NO_INTERNET -> "No internet connectivity"
-                                        BackendReachability.WAKING_UP -> "Backend waking from cold start"
-                                        BackendReachability.REACHABLE -> "Backend reachable"
-                                        BackendReachability.AUTH_EXPIRED -> "Authentication expired"
-                                        BackendReachability.REQUEST_REJECTED -> "Request rejected by backend"
-                                        BackendReachability.UNREACHABLE -> "Backend unreachable"
-                                        BackendReachability.UNKNOWN -> "Not probed yet"
-                                    }
-                                    Text("Server Status: $reachLabel", color = MainText, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-                                    Text(
-                                        "P2P Radio: Service=${if (fgServiceRunning) "ON" else "OFF"} · Adv=${if (advertisingActive) "ON" else "OFF"} · Disc=${if (discoveryActive) "ON" else "OFF"}",
-                                        color = SecondaryText,
-                                        fontSize = 11.sp,
-                                    )
-                                    Text("Connected Anonymous Peers: ${peers.values.count { it.connected }} · $meshStatus", color = SecondaryText, fontSize = 11.sp)
-                                    OutlinedButton(
-                                        onClick = { scope.launch { syncClient.probeBackendHealth() } },
-                                        modifier = Modifier.fillMaxWidth(),
-                                    ) {
-                                        Text("Check Server Health", color = MainText, fontSize = 11.sp)
-                                    }
-                                    if (p2pDiagnostics.isNotEmpty()) {
-                                        Text("Recent P2P Events (ADB tag: AEGIS_P2P):", color = MainText, fontWeight = FontWeight.SemiBold, fontSize = 11.sp)
-                                        p2pDiagnostics.take(8).forEach { ev ->
-                                            Text(
-                                                "${ev.timestampUtc.takeLast(8)} [${ev.stage}] ${ev.detail}",
-                                                color = SecondaryText,
-                                                fontSize = 10.sp,
-                                            )
-                                        }
                                     }
                                 }
                             }
@@ -1235,13 +1314,25 @@ private fun NativeAuthScreen(
             .padding(24.dp),
         verticalArrangement = Arrangement.Center,
     ) {
-        Text("AEGIS", color = MainText, fontSize = 30.sp, fontWeight = FontWeight.Black)
-        Text(
-            "When Networks Fail, We Don't.",
-            color = EmergencyRed,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.SemiBold,
-        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Image(
+                painter = painterResource(id = R.drawable.ic_aegis_logo),
+                contentDescription = "AEGIS Logo",
+                modifier = Modifier.size(48.dp),
+            )
+            Column {
+                Text("AEGIS", color = MainText, fontSize = 30.sp, fontWeight = FontWeight.Black)
+                Text(
+                    "When Networks Fail, We Don't.",
+                    color = EmergencyRed,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+        }
         Spacer(Modifier.height(24.dp))
         Card(
             colors = CardDefaults.cardColors(containerColor = CardSurface),
@@ -1341,12 +1432,13 @@ private fun NativeAuthScreen(
 }
 
 @Composable
-private fun StatusPill(text: String, color: Color) {
+private fun StatusPill(text: String, color: Color, onClick: (() -> Unit)? = null) {
+    val baseModifier = Modifier
+        .clip(RoundedCornerShape(50))
+        .background(color.copy(alpha = 0.12f))
+    val clickableModifier = if (onClick != null) baseModifier.clickable(onClick = onClick) else baseModifier
     Box(
-        modifier = Modifier
-            .clip(RoundedCornerShape(50))
-            .background(color.copy(alpha = 0.12f))
-            .padding(horizontal = 9.dp, vertical = 4.dp),
+        modifier = clickableModifier.padding(horizontal = 9.dp, vertical = 4.dp),
     ) {
         Text(text = text, color = color, fontSize = 10.sp, fontWeight = FontWeight.Bold)
     }
@@ -1616,4 +1708,10 @@ private fun statusColor(status: String): Color = when (status) {
     DeliveryStatus.QUEUED_FOR_CLOUD, DeliveryStatus.RETRY_PENDING, "DISPATCH_PENDING" -> WarningAmber
     DeliveryStatus.DELIVERY_FAILED, DeliveryStatus.EXPIRED, "CRITICAL" -> EmergencyRed
     else -> SecondaryText
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
 }

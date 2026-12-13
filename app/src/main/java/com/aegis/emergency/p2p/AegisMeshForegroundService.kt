@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
@@ -37,6 +38,7 @@ class AegisMeshForegroundService : Service() {
         if (intent?.action == ACTION_STOP) {
             AegisPreferences.setAutoMeshEnabled(applicationContext, false)
             NearbyRelayManager.getInstance(applicationContext).stopMeshRadio()
+            _serviceStartupRequested.value = false
             _serviceRunning.value = false
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
@@ -49,18 +51,23 @@ class AegisMeshForegroundService : Service() {
             "Automatically guarding offline SOS & alert delivery.",
         )
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+            _serviceRunning.value = true
+            NearbyRelayManager.getInstance(applicationContext).startMeshRadio()
+        } catch (_: SecurityException) {
+            _serviceRunning.value = false
+            stopSelf()
+            return START_NOT_STICKY
         }
-
-        _serviceRunning.value = true
-        NearbyRelayManager.getInstance(applicationContext).startMeshRadio()
         return START_STICKY
     }
 
@@ -109,14 +116,38 @@ class AegisMeshForegroundService : Service() {
         const val ACTION_START = "com.aegis.emergency.action.START_MESH"
         const val ACTION_STOP = "com.aegis.emergency.action.STOP_MESH"
 
+        private val _serviceStartupRequested = MutableStateFlow(false)
+        val serviceStartupRequested: StateFlow<Boolean> = _serviceStartupRequested
+
         private val _serviceRunning = MutableStateFlow(false)
         val serviceRunning: StateFlow<Boolean> = _serviceRunning
 
         fun start(context: Context) {
+            _serviceStartupRequested.value = true
+            val missingRequired = NearbyPermissionHelper.missingRequiredNearbyPermissions(
+                sdkInt = Build.VERSION.SDK_INT,
+                isGranted = { perm ->
+                    ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED
+                },
+            )
+            if (missingRequired.isNotEmpty()) {
+                _serviceRunning.value = false
+                NearbyRelayManager.getInstance(context.applicationContext).startMeshRadio()
+                return
+            }
+            if (!NearbyPermissionHelper.shouldLaunchNewRelayService(_serviceRunning.value, hasAllRequiredNearbyPermissions = true)) {
+                // Avoid duplicate foreground-service startups; ensure radio is healed/active
+                NearbyRelayManager.getInstance(context.applicationContext).startMeshRadio()
+                return
+            }
             val intent = Intent(context, AegisMeshForegroundService::class.java).apply {
                 action = ACTION_START
             }
-            ContextCompat.startForegroundService(context, intent)
+            try {
+                ContextCompat.startForegroundService(context, intent)
+            } catch (_: Exception) {
+                _serviceRunning.value = false
+            }
         }
 
         fun stop(context: Context) {

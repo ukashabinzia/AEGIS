@@ -316,7 +316,7 @@ export function IncidentsTab({
             {selectedDetail.citizen_username ? ` (@${selectedDetail.citizen_username})` : ""}
           </span>
           <span className="font-mono text-[11px] text-slate-400">
-            {selectedDetail.source} · {new Date(selectedDetail.created_at).toLocaleString()}
+            {new Date(selectedDetail.created_at).toLocaleString()}
           </span>
         </div>
         <p className="mt-2 text-sm leading-relaxed text-slate-100">{selectedDetail.description}</p>
@@ -627,7 +627,7 @@ export function IncidentsTab({
                 className="rounded-lg border border-slate-800 bg-navy-950/60 p-2.5 text-xs"
               >
                 <div className="text-[10px] text-slate-500">
-                  {r.reporter_identifier || "Citizen"} · {r.source} ·{" "}
+                  {r.reporter_identifier || "Citizen"} ·{" "}
                   {new Date(r.reported_at).toLocaleTimeString()}
                 </div>
                 <p className="mt-1 text-slate-200">{r.description}</p>
